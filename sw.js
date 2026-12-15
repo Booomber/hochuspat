@@ -1,5 +1,7 @@
-/* ХочуСпать — offline service worker (app shell cache, stale-while-revalidate) */
-const CACHE = 'hochuspat-v2';
+/* ХочуСпать — offline service worker (app shell cache, stale-while-revalidate).
+   Новый воркер ждёт, пока страница не попросит его активировать (сообщение SKIP_WAITING),
+   чтобы обновление происходило по кнопке «Обновить», а не посреди заполнения формы. */
+const CACHE = 'hochuspat-v3';
 const ASSETS = [
   './',
   './index.html',
@@ -13,14 +15,14 @@ const ASSETS = [
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/icon-maskable-512.png',
+  './icons/splash-1290x2796.png',
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE)
-      .then((cache) => cache.addAll(ASSETS))
-      .then(() => self.skipWaiting())
+      .then((cache) => cache.addAll(ASSETS.map((url) => new Request(url, { cache: 'reload' }))))
   );
 });
 
@@ -35,6 +37,12 @@ self.addEventListener('activate', (event) => {
       )
       .then(() => self.clients.claim())
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('fetch', (event) => {
@@ -127,18 +135,14 @@ async function handleAsset(event, request) {
     return cached;
   }
 
-  try {
-    const res = await fetch(request);
-    if (res && res.ok) {
-      try {
-        const cache = await caches.open(CACHE);
-        await cache.put(request, res.clone());
-      } catch {
-        /* ignore cache write failures */
-      }
+  const res = await fetch(request);
+  if (res && res.ok) {
+    try {
+      const cache = await caches.open(CACHE);
+      await cache.put(request, res.clone());
+    } catch {
+      /* ignore cache write failures */
     }
-    return res;
-  } catch (err) {
-    throw err;
   }
+  return res;
 }

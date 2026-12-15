@@ -157,18 +157,45 @@ function numOrNull(x) {
   return Number.isFinite(v) ? v : null;
 }
 
+function numOrZero(x) {
+  if (x === null || x === undefined || x === '') return 0;
+  const v = Number(x);
+  return Number.isFinite(v) && v >= 0 ? v : 0;
+}
+
+function median(values) {
+  const v = values
+    .filter(x => x !== null && x !== undefined && x !== '' && Number.isFinite(Number(x)))
+    .map(Number)
+    .sort((a, b) => a - b);
+  if (!v.length) return null;
+  const mid = Math.floor(v.length / 2);
+  return v.length % 2 === 1 ? v[mid] : (v[mid - 1] + v[mid]) / 2;
+}
+
+function clamp(x, lo, hi) {
+  return Math.max(lo, Math.min(hi, x));
+}
+
 export function nightMetrics(n) {
   const bed = new Date(n.bedAt);
   const sleep = new Date(n.sleepAt);
   const wake = new Date(n.wakeAt);
   const timeInBed = Math.max(0, (wake - bed) / MIN);
   const latency = Math.max(0, (sleep - bed) / MIN);
-  const sleepMin = Math.max(0, (wake - sleep) / MIN);
+  const rawSleepMin = Math.max(0, (wake - sleep) / MIN);
+  const rawWaso = n.morning && typeof n.morning === 'object' ? n.morning.wasoMin : undefined;
+  const hasWaso = rawWaso !== undefined && rawWaso !== null && rawWaso !== '';
+  const wasoMin = hasWaso ? numOrZero(rawWaso) : 0;
+  const sleepMin = Math.max(0, rawSleepMin - wasoMin);
   const efficiency = timeInBed > 0 ? Math.min(100, (sleepMin / timeInBed) * 100) : 0;
   const events = Array.isArray(n.events) ? n.events : [];
   return {
     timeInBed,
     latency,
+    rawSleepMin,
+    wasoMin,
+    hasWaso,
     sleepMin,
     efficiency,
     bedClock: clockOf(bed),
@@ -258,6 +285,7 @@ export function summarize(nights, days, targetSleepMin, refDateStr) {
     stdWakeMin: stdWake,
     consistency,
     debtMin: count ? rows.reduce((acc, r) => acc + (targetSleepMin - r.m.sleepMin), 0) : null,
+    shortfallMin: count ? rows.reduce((acc, r) => acc + Math.max(0, targetSleepMin - r.m.sleepMin), 0) : null,
     avgQuality: avg(pick(n => n.morning && n.morning.quality)),
     avgMoodMorning: avg(pick(n => n.morning && n.morning.mood)),
     avgEnergy: avg(pick(n => n.morning && n.morning.energy)),
@@ -265,6 +293,218 @@ export function summarize(nights, days, targetSleepMin, refDateStr) {
     avgStress: avg(pick(n => n.evening && n.evening.stress)),
     avgScreenMin: avg(pick(n => n.evening && n.evening.screenMin)),
     avgNapMin: avg(pick(n => n.evening && n.evening.napMin)),
+  };
+}
+
+// ---------- Ступенчатая цель отбоя ----------
+
+export const BASELINE_NIGHTS = 5;
+export const STEP_MIN = 15;
+export const GOOD_STREAK = 3;
+export const BAD_STREAK = 2;
+export const LATENCY_GOOD = 30;
+export const SE_GOOD_WASO = 85;
+export const SE_GOOD_NO_WASO = 90;
+export const MIN_WINDOW = 360;
+export const MAX_WINDOW = 495;
+
+const DEFAULT_SETTINGS = { targetWake: '09:00', sleepNeedMin: 480, latencyBufferMin: 15 };
+
+function normalizeSettings(settings) {
+  return { ...DEFAULT_SETTINGS, ...(settings || {}) };
+}
+
+function roundTo15(x) {
+  return Math.round(x / STEP_MIN) * STEP_MIN;
+}
+
+function isValidNight(n) {
+  if (!n || typeof n.date !== 'string' || !n.bedAt || !n.sleepAt || !n.wakeAt) return false;
+  return Number.isFinite(new Date(n.bedAt).getTime())
+    && Number.isFinite(new Date(n.sleepAt).getTime())
+    && Number.isFinite(new Date(n.wakeAt).getTime());
+}
+
+function modClock(min) {
+  return ((min % 1440) + 1440) % 1440;
+}
+
+export function computeStepPlan(nights, settings, refDateStr) {
+  const st = normalizeSettings(settings);
+  const finalAnchorClock = hhmmToMin(st.targetWake);
+  const finalWindowMin = st.sleepNeedMin + st.latencyBufferMin;
+  const finalBedClock = targetBedtimeMin(st);
+
+  if (st.stepwise === false) {
+    return {
+      enabled: false,
+      phase: 'off',
+      anchorClock: finalAnchorClock,
+      windowMin: finalWindowMin,
+      bedClock: finalBedClock,
+      finalAnchorClock,
+      finalBedClock,
+      finalWindowMin,
+      baselineNeed: BASELINE_NIGHTS,
+      baselineCount: 0,
+      stepIndex: 0,
+      totalSteps: 0,
+      nightsGoodStreak: 0,
+      nightsBadStreak: 0,
+      nightsToNext: GOOD_STREAK,
+      nightsToBack: BAD_STREAK,
+      inStepNights: 0,
+      atInitial: true,
+      lastNightGood: null,
+      initialAnchor: finalAnchorClock,
+      initialWindow: finalWindowMin,
+    };
+  }
+
+  // Отсортированная копия валидных ночей — входной массив не мутируем.
+  const sorted = (Array.isArray(nights) ? nights : [])
+    .filter(isValidNight)
+    .slice()
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+
+  const base = sorted.slice(0, BASELINE_NIGHTS);
+  const baselineCount = Math.min(BASELINE_NIGHTS, sorted.length);
+
+  let initialAnchor = finalAnchorClock;
+  let initialWindow = finalWindowMin;
+  let totalSteps = 0;
+
+  if (base.length > 0) {
+    const wakeAdj = base.map(n => {
+      const w = clockOf(n.wakeAt);
+      return w < 240 ? w + 1440 : w;
+    });
+    const medianWake = modClock(median(wakeAdj));
+    const medianTst = median(base.map(n => nightMetrics(n).sleepMin));
+
+    initialWindow = clamp(roundTo15(medianTst + 30), MIN_WINDOW, MAX_WINDOW);
+    initialWindow = Math.max(Math.min(initialWindow, finalWindowMin), Math.min(MIN_WINDOW, finalWindowMin));
+
+    const lateWake = signedClockDiff(medianWake, finalAnchorClock);
+    if (lateWake > 30) {
+      initialAnchor = Math.max(
+        finalAnchorClock + STEP_MIN,
+        Math.floor((medianWake - 30) / STEP_MIN) * STEP_MIN,
+      );
+    } else {
+      initialAnchor = finalAnchorClock;
+    }
+
+    const anchorSteps = Math.max(0, Math.round((initialAnchor - finalAnchorClock) / STEP_MIN));
+    const windowSteps = Math.max(0, Math.round((finalWindowMin - initialWindow) / STEP_MIN));
+    totalSteps = anchorSteps + windowSteps;
+  }
+
+  const initialBed = modClock(initialAnchor - initialWindow);
+
+  if (sorted.length < BASELINE_NIGHTS) {
+    return {
+      enabled: true,
+      phase: 'baseline',
+      baselineNeed: BASELINE_NIGHTS,
+      baselineCount,
+      anchorClock: initialAnchor,
+      windowMin: initialWindow,
+      bedClock: initialBed,
+      finalAnchorClock,
+      finalBedClock,
+      finalWindowMin,
+      stepIndex: 0,
+      totalSteps,
+      nightsGoodStreak: 0,
+      nightsBadStreak: 0,
+      nightsToNext: GOOD_STREAK,
+      nightsToBack: BAD_STREAK,
+      inStepNights: 0,
+      atInitial: true,
+      lastNightGood: null,
+      initialAnchor,
+      initialWindow,
+    };
+  }
+
+  let anchor = initialAnchor;
+  let windowMin = initialWindow;
+  let goodStreak = 0;
+  let badStreak = 0;
+  let stepsTaken = 0;
+  let inStepNights = 0;
+  let lastNightGood = null;
+
+  for (const n of sorted.slice(BASELINE_NIGHTS)) {
+    const m = nightMetrics(n);
+    const isGood = m.latency <= LATENCY_GOOD
+      && m.efficiency >= (m.hasWaso ? SE_GOOD_WASO : SE_GOOD_NO_WASO);
+    const isBad = m.latency > LATENCY_GOOD;
+
+    if (isGood) {
+      goodStreak++;
+      badStreak = 0;
+    } else if (isBad) {
+      badStreak++;
+      goodStreak = 0;
+    } else {
+      goodStreak = 0;
+      badStreak = 0;
+    }
+
+    inStepNights++;
+
+    if (goodStreak >= GOOD_STREAK && stepsTaken < totalSteps) {
+      if (anchor > finalAnchorClock) {
+        anchor -= STEP_MIN;
+      } else if (windowMin < finalWindowMin) {
+        windowMin += STEP_MIN;
+      }
+      stepsTaken++;
+      goodStreak = 0;
+      badStreak = 0;
+      inStepNights = 0;
+    } else if (badStreak >= BAD_STREAK && stepsTaken > 0) {
+      if (windowMin > initialWindow) {
+        windowMin -= STEP_MIN;
+      } else if (anchor < initialAnchor) {
+        anchor += STEP_MIN;
+      }
+      stepsTaken--;
+      goodStreak = 0;
+      badStreak = 0;
+      inStepNights = 0;
+    }
+
+    lastNightGood = isGood;
+  }
+
+  const bedClock = modClock(anchor - windowMin);
+  const phase = stepsTaken >= totalSteps ? 'final' : 'stepping';
+
+  return {
+    enabled: true,
+    phase,
+    baselineNeed: BASELINE_NIGHTS,
+    baselineCount,
+    anchorClock: anchor,
+    windowMin,
+    bedClock,
+    finalAnchorClock,
+    finalBedClock,
+    finalWindowMin,
+    stepIndex: stepsTaken,
+    totalSteps,
+    nightsGoodStreak: goodStreak,
+    nightsBadStreak: badStreak,
+    nightsToNext: GOOD_STREAK - goodStreak,
+    nightsToBack: BAD_STREAK - badStreak,
+    inStepNights,
+    atInitial: stepsTaken === 0,
+    lastNightGood,
+    initialAnchor,
+    initialWindow,
   };
 }
 
@@ -294,102 +534,312 @@ export function pearson(xs, ys) {
   return { r: sxy / Math.sqrt(sxx * syy), n };
 }
 
+export const CORR_MIN_N = 10;
+export const CORR_MIN_R = 0.6;
+export const CORR_MAX_P = 0.01;
+export const CORR_PRELIMINARY_N = 14;
+
+function validPair(x, y) {
+  return x !== null && x !== undefined && y !== null && y !== undefined
+    && Number.isFinite(x) && Number.isFinite(y);
+}
+
+function averageRanks(values) {
+  const n = values.length;
+  const idx = values.map((_, i) => i).sort((a, b) => values[a] - values[b]);
+  const res = new Array(n);
+  let i = 0;
+  while (i < n) {
+    let j = i;
+    while (j + 1 < n && values[idx[j + 1]] === values[idx[i]]) j++;
+    const avg = (i + j) / 2 + 1;
+    for (let k = i; k <= j; k++) res[idx[k]] = avg;
+    i = j + 1;
+  }
+  return res;
+}
+
+export function spearman(xs, ys) {
+  const pairs = [];
+  for (let i = 0; i < xs.length; i++) {
+    const x = xs[i], y = ys[i];
+    if (validPair(x, y)) pairs.push([x, y]);
+  }
+  const n = pairs.length;
+  if (n < 3) return null;
+  const xv = pairs.map(p => p[0]);
+  const yv = pairs.map(p => p[1]);
+  if (xv.every(v => v === xv[0]) || yv.every(v => v === yv[0])) return null;
+  const rx = averageRanks(xv);
+  const ry = averageRanks(yv);
+  const c = pearson(rx, ry);
+  if (!c || !c.n) return null;
+  return { r: c.r, n };
+}
+
+function logGamma(x) {
+  const cof = [
+    76.18009172947146,
+    -86.50532032941677,
+    24.01409824083091,
+    -1.231739572450155,
+    0.1208650973866179e-2,
+    -0.5395239384953e-5,
+  ];
+  let y = x;
+  let tmp = x + 5.5;
+  tmp -= (x + 0.5) * Math.log(tmp);
+  let ser = 1.000000000190015;
+  for (let j = 0; j < 6; j++) ser += cof[j] / ++y;
+  return -tmp + Math.log(2.5066282746310005 * ser / x);
+}
+
+function betacf(a, b, x) {
+  const MAXIT = 300;
+  const EPS = 3e-14;
+  const FPMIN = 1e-300;
+  const qab = a + b;
+  const qap = a + 1;
+  const qam = a - 1;
+  let c = 1;
+  let d = 1 - qab * x / qap;
+  if (Math.abs(d) < FPMIN) d = FPMIN;
+  d = 1 / d;
+  let h = d;
+  for (let m = 1; m <= MAXIT; m++) {
+    const m2 = 2 * m;
+    let aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+    d = 1 + aa * d;
+    if (Math.abs(d) < FPMIN) d = FPMIN;
+    c = 1 + aa / c;
+    if (Math.abs(c) < FPMIN) c = FPMIN;
+    d = 1 / d;
+    h *= d * c;
+    aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+    d = 1 + aa * d;
+    if (Math.abs(d) < FPMIN) d = FPMIN;
+    c = 1 + aa / c;
+    if (Math.abs(c) < FPMIN) c = FPMIN;
+    d = 1 / d;
+    const del = d * c;
+    h *= del;
+    if (Math.abs(del - 1) < EPS) break;
+  }
+  return h;
+}
+
+function betai(a, b, x) {
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  const bt = Math.exp(
+    logGamma(a + b) - logGamma(a) - logGamma(b)
+    + a * Math.log(x) + b * Math.log(1 - x),
+  );
+  if (x < (a + 1) / (a + b + 2)) return bt * betacf(a, b, x) / a;
+  return 1 - bt * betacf(b, a, 1 - x) / b;
+}
+
+export function corrPValue(r, n) {
+  if (!Number.isFinite(r) || !Number.isFinite(n)) return 1;
+  if (n < 3) return 1;
+  const ar = Math.abs(r);
+  if (ar === 1) return 0;
+  if (ar > 1) return 1;
+  const df = n - 2;
+  const t = ar * Math.sqrt(df / (1 - ar * ar));
+  const x = df / (df + t * t);
+  return clamp(betai(df / 2, 0.5, x), 0, 1);
+}
+
+const SCREEN_GROUPS = [
+  { label: 'Экран до 30 мин', test: q => q.x <= 30 },
+  { label: 'Экран от 1 часа', test: q => q.x >= 60 },
+];
+
+const PHONE_GROUPS = [
+  { label: 'Без телефона ночью', test: q => q.x === 0 },
+  { label: 'С телефоном ночью', test: q => q.x >= 1 },
+];
+
+function bedGroups(settings) {
+  const targetBedRel = ((targetBedtimeMin(settings) - 1080) % 1440 + 1440) % 1440;
+  return [
+    { label: 'Лёг до ступени', test: q => q.x <= targetBedRel },
+    { label: 'Лёг на час позже ступени', test: q => q.x >= targetBedRel + 60 },
+  ];
+}
+
+const STRESS_GROUPS = [
+  { label: 'Стресс 1–2', test: q => q.x <= 2 },
+  { label: 'Стресс 4–5', test: q => q.x >= 4 },
+];
+
+const NAP_GROUPS = [
+  { label: 'Без дневного сна', test: q => q.x === 0 },
+  { label: 'С дневным сном', test: q => q.x > 0 },
+];
+
+const fmtOutOf5 = v => `${fmtDec(v, 1)} из 5`;
+const fmtMin = v => `${Math.round(v)} мин`;
+
 const CORR_PAIRS = [
   {
-    key: 'screen_quality', x: 'Экран вечером', y: 'Качество сна',
+    key: 'screen_quality', x: 'Экран перед сном', y: 'Качество сна',
     xf: n => n.evening && n.evening.screenMin, yf: n => n.morning && n.morning.quality,
-    pos: 'Чем больше экранного времени вечером, тем выше оценка сна.',
-    neg: 'Чем больше экранного времени вечером, тем ниже оценка сна.',
+    ordinal: true, groups: () => SCREEN_GROUPS, fmtY: fmtOutOf5,
+    pos: 'Чем больше экран перед сном, тем выше оценка сна.',
+    neg: 'Чем больше экран перед сном, тем ниже оценка сна.',
   },
   {
-    key: 'screen_latency', x: 'Экран вечером', y: 'Засыпание',
+    key: 'screen_latency', x: 'Экран перед сном', y: 'Засыпание',
     xf: n => n.evening && n.evening.screenMin, yf: n => nightMetrics(n).latency,
-    pos: 'Чем больше экран вечером, тем дольше засыпаешь.',
-    neg: 'Чем больше экран вечером, тем быстрее засыпаешь.',
+    ordinal: false, groups: () => SCREEN_GROUPS, fmtY: fmtMin,
+    pos: 'Чем больше экран перед сном, тем дольше засыпаешь.',
+    neg: 'Чем больше экран перед сном, тем быстрее засыпаешь.',
   },
   {
-    key: 'screen_sleep', x: 'Экран вечером', y: 'Длительность сна',
+    key: 'screen_sleep', x: 'Экран перед сном', y: 'Длительность сна',
     xf: n => n.evening && n.evening.screenMin, yf: n => nightMetrics(n).sleepMin,
-    pos: 'Чем больше экран вечером, тем дольше сон.',
-    neg: 'Чем больше экран вечером, тем короче сон.',
+    ordinal: false, groups: () => SCREEN_GROUPS, fmtY: fmtDur,
+    pos: 'Чем больше экран перед сном, тем дольше сон.',
+    neg: 'Чем больше экран перед сном, тем короче сон.',
+  },
+  {
+    key: 'nightphone_quality', x: 'Ночной телефон', y: 'Качество сна',
+    xf: n => (nightMetrics(n).phoneEvents > 0 ? 1 : 0), yf: n => n.morning && n.morning.quality,
+    ordinal: true, groups: () => PHONE_GROUPS, fmtY: fmtOutOf5,
+    pos: 'Ночи с телефоном — качество сна выше.',
+    neg: 'Ночи с телефоном — качество сна ниже.',
   },
   {
     key: 'bed_sleep', x: 'Время отбоя', y: 'Длительность сна',
     xf: n => nightMetrics(n).bedRel, yf: n => nightMetrics(n).sleepMin,
+    ordinal: false, groups: bedGroups, fmtY: fmtDur,
     pos: 'Чем позже отбой, тем дольше сон.',
     neg: 'Чем позже отбой, тем короче сон.',
   },
   {
     key: 'bed_quality', x: 'Время отбоя', y: 'Качество сна',
     xf: n => nightMetrics(n).bedRel, yf: n => n.morning && n.morning.quality,
+    ordinal: true, groups: bedGroups, fmtY: fmtOutOf5,
     pos: 'Чем позже отбой, тем выше оценка сна.',
     neg: 'Чем позже отбой, тем ниже оценка сна.',
   },
   {
     key: 'stress_quality', x: 'Стресс за день', y: 'Качество сна',
     xf: n => n.evening && n.evening.stress, yf: n => n.morning && n.morning.quality,
+    ordinal: true, groups: () => STRESS_GROUPS, fmtY: fmtOutOf5,
     pos: 'Чем выше стресс, тем выше оценка сна.',
     neg: 'Чем выше стресс за день, тем ниже оценка сна.',
   },
   {
     key: 'stress_latency', x: 'Стресс за день', y: 'Засыпание',
     xf: n => n.evening && n.evening.stress, yf: n => nightMetrics(n).latency,
+    ordinal: true, groups: () => STRESS_GROUPS, fmtY: fmtMin,
     pos: 'Чем выше стресс, тем дольше засыпаешь.',
     neg: 'Чем выше стресс, тем быстрее засыпаешь.',
   },
   {
     key: 'moodE_quality', x: 'Настроение вечером', y: 'Качество сна',
     xf: n => n.evening && n.evening.mood, yf: n => n.morning && n.morning.quality,
+    ordinal: true, groups: 'median', fmtY: fmtOutOf5,
     pos: 'Чем лучше настроение вечером, тем выше оценка сна.',
     neg: 'Чем лучше настроение вечером, тем ниже оценка сна.',
   },
   {
     key: 'moodE_moodM', x: 'Настроение вечером', y: 'Настроение утром',
     xf: n => n.evening && n.evening.mood, yf: n => n.morning && n.morning.mood,
+    ordinal: true, groups: 'median', fmtY: fmtOutOf5,
     pos: 'Настроение утром следует за вечерним.',
     neg: 'Чем лучше настроение вечером, тем хуже утром.',
   },
   {
     key: 'quality_sleep', x: 'Длительность сна', y: 'Качество сна',
     xf: n => nightMetrics(n).sleepMin, yf: n => n.morning && n.morning.quality,
+    ordinal: true, groups: 'median', fmtY: fmtOutOf5,
     pos: 'Чем дольше сон, тем выше оценка качества.',
     neg: 'Чем дольше сон, тем ниже оценка качества.',
   },
   {
     key: 'energy_sleep', x: 'Длительность сна', y: 'Энергия',
     xf: n => nightMetrics(n).sleepMin, yf: n => n.morning && n.morning.energy,
+    ordinal: true, groups: 'median', fmtY: fmtOutOf5,
     pos: 'Чем дольше сон, тем больше энергии днём.',
     neg: 'Чем дольше сон, тем меньше энергии днём.',
   },
   {
     key: 'energy_quality', x: 'Качество сна', y: 'Энергия',
     xf: n => n.morning && n.morning.quality, yf: n => n.morning && n.morning.energy,
+    ordinal: true, groups: 'median', fmtY: fmtOutOf5,
     pos: 'Чем выше оценка сна, тем больше энергии.',
     neg: 'Чем выше оценка сна, тем меньше энергии.',
   },
   {
     key: 'nap_quality', x: 'Дневной сон', y: 'Качество сна',
     xf: n => n.evening && n.evening.napMin, yf: n => n.morning && n.morning.quality,
+    ordinal: true, groups: () => NAP_GROUPS, fmtY: fmtOutOf5,
     pos: 'Чем длиннее дневной сон, тем выше оценка ночного.',
     neg: 'Чем длиннее дневной сон, тем ниже оценка ночного.',
   },
-  {
-    key: 'nap_sleep', x: 'Дневной сон', y: 'Длительность сна',
-    xf: n => n.evening && n.evening.napMin, yf: n => nightMetrics(n).sleepMin,
-    pos: 'Чем длиннее дневной сон, тем длиннее ночной.',
-    neg: 'Чем длиннее дневной сон, тем короче ночной.',
-  },
 ];
 
-export function correlations(nights) {
+function buildGroups(pair, pairs, settings) {
+  let defs = null;
+  if (pair.groups === 'median') {
+    if (!pairs.length) return null;
+    const vals = pairs.map(q => q.x);
+    const mn = Math.min(...vals);
+    const mx = Math.max(...vals);
+    if (mn === mx) return null;
+    const med = median(vals);
+    defs = [
+      { label: `${pair.x} ниже обычного`, test: q => q.x <= med },
+      { label: `${pair.x} выше обычного`, test: q => q.x > med },
+    ];
+  } else {
+    defs = pair.groups(settings);
+  }
+  const groups = [];
+  for (const d of defs) {
+    const ys = pairs.filter(d.test).map(q => q.y);
+    if (ys.length >= 3) {
+      const avg = ys.reduce((a, b) => a + b, 0) / ys.length;
+      groups.push({ label: d.label, avg, avgText: pair.fmtY(avg), count: ys.length });
+    }
+  }
+  return groups.length >= 2 ? groups : null;
+}
+
+export function correlations(nights, settings) {
+  const st = normalizeSettings(settings);
+  const list = Array.isArray(nights) ? nights : [];
   const res = [];
   for (const p of CORR_PAIRS) {
-    const xs = nights.map(p.xf);
-    const ys = nights.map(p.yf);
-    const c = pearson(xs, ys);
-    if (c && c.n >= 5 && Math.abs(c.r) >= 0.35) {
-      res.push({ key: p.key, x: p.x, y: p.y, r: c.r, n: c.n, text: c.r > 0 ? p.pos : p.neg });
+    const pairs = [];
+    for (const n of list) {
+      const x = p.xf(n);
+      const y = p.yf(n);
+      if (validPair(x, y)) pairs.push({ n, x, y });
     }
+    const xs = pairs.map(q => q.x);
+    const ys = pairs.map(q => q.y);
+    const c = p.ordinal ? spearman(xs, ys) : pearson(xs, ys);
+    if (!c || !c.n) continue;
+    if (c.n < CORR_MIN_N || Math.abs(c.r) < CORR_MIN_R) continue;
+    const pv = corrPValue(clamp(c.r, -1, 1), c.n);
+    if (!(pv < CORR_MAX_P)) continue;
+    res.push({
+      key: p.key,
+      x: p.x,
+      y: p.y,
+      r: c.r,
+      n: c.n,
+      p: pv,
+      text: c.r > 0 ? p.pos : p.neg,
+      strength: correlationStrength(c.r),
+      preliminary: c.n < CORR_PRELIMINARY_N,
+      groups: buildGroups(p, pairs, st),
+    });
   }
   res.sort((a, b) => Math.abs(b.r) - Math.abs(a.r));
   return res;
@@ -404,14 +854,20 @@ export function correlationStrength(r) {
 
 // ---------- Личные советы ----------
 
-export function buildAdvice(nights, settings, refDateStr) {
+export function buildAdvice(nights, settings, refDateStr, plan = computeStepPlan(nights, settings, refDateStr)) {
   const targetSleep = settings.sleepNeedMin;
-  const targetBed = targetBedtimeMin(settings);
-  const wakeStr = settings.targetWake;
   const s7 = summarize(nights, 7, targetSleep, refDateStr);
   const s14 = summarize(nights, 14, targetSleep, refDateStr);
   const s = s7.count >= 3 ? s7 : s14;
+  const periodName = s.days === 7 ? '7 дней' : 'две недели';
   const cards = [];
+
+  if (plan.enabled && plan.phase === 'baseline') {
+    return [{
+      title: `Сбор базы: ${plan.baselineCount} из 5 ночей`,
+      text: `Первые 5 ночей просто записывай сон без требований. Дальше отбой будет сдвигаться на 15 минут раньше после 3 хороших ночей подряд (засыпание ≤30 мин и эффективность ≥85–90%). Ориентир сейчас — отбой ${fmtClock(plan.bedClock)}, подъём ${fmtClock(plan.anchorClock)}.`,
+    }];
+  }
 
   if (s.count < 2) {
     return [{
@@ -420,110 +876,101 @@ export function buildAdvice(nights, settings, refDateStr) {
     }];
   }
 
-  // 1. Долг сна за неделю
-  if (s7.count >= 2) {
-    if (s7.debtMin >= 90) {
-      cards.push({
-        title: 'Накопился недосып',
-        text: `За последние 7 дней не хватило ${fmtDur(s7.debtMin)} сна до цели ${fmtDur(targetSleep)}. Не отсыпайся радикально: лучший ход — сдвинуть отбой на 30–45 минут раньше, а подъём оставить в ${wakeStr}.`,
-      });
-    } else if (s7.debtMin <= -60) {
-      cards.push({
-        title: 'Сна достаточно',
-        text: `За неделю ты спишь даже больше цели на ${fmtDur(-s7.debtMin)}. Если качество при этом низкое — дело не в количестве, а в режиме и вечере.`,
-      });
-    }
+  // a) Недобор или профицит сна за неделю
+  if (s7.count >= 2 && s7.shortfallMin >= 60) {
+    cards.push({
+      title: 'Сон за неделю ниже ориентира',
+      text: `За 7 дней по ${s7.count} ${plural(s7.count, ['ночи', 'ночей', 'ночей'])} не хватило ${fmtDur(s7.shortfallMin)} до ориентира ${fmtDur(targetSleep)}. Не отсыпайся радикально — иди по ступеням: сейчас отбой ${fmtClock(plan.bedClock)}, подъём ${fmtClock(plan.anchorClock)}.`,
+    });
+  } else if (s7.count >= 2 && s7.avgSleepMin > targetSleep + 30) {
+    cards.push({
+      title: 'Сон больше ориентира',
+      text: `В среднем ${fmtDur(s7.avgSleepMin)} — на ${fmtDur(s7.avgSleepMin - targetSleep)} больше ориентира ${fmtDur(targetSleep)}. Если качество низкое, дело не в количестве.`,
+    });
   }
 
-  // 2. Отбой относительно цели
+  // b) Отбой относительно текущей ступени (или цели, если ступени выключены)
   if (s.avgBedClock !== null) {
-    const diff = signedClockDiff(s.avgBedClock, targetBed);
-    const periodName = s.days === 7 ? 'неделю' : 'две недели';
+    const ref = plan.bedClock;
+    const diff = signedClockDiff(s.avgBedClock, ref);
+    const stepWord = plan.enabled ? 'ступени' : 'цели';
     if (diff >= 25) {
+      const next = plan.enabled && plan.phase !== 'final'
+        ? ` Следующая ступень откроется после ${plan.nightsToNext} ${plural(plan.nightsToNext, ['хорошей ночи', 'хороших ночей', 'хороших ночей'])} подряд.`
+        : '';
+      const final = plan.enabled ? ` Финальная цель — отбой ${fmtClock(plan.finalBedClock)}.` : '';
       cards.push({
-        title: 'Отбой позже цели',
-        text: `Средний отбой за ${periodName} — ${fmtClock(s.avgBedClock)}, это на ${fmtDur(diff)} позже цели (${fmtClock(targetBed)}). Не сдвигай сразу на часы: уводи отбой на 15 минут раньше каждые 2–3 дня, а подъём держи в ${wakeStr}.`,
+        title: `Отбой позже ${stepWord}`,
+        text: `Средний отбой за ${periodName} — ${fmtClock(s.avgBedClock)}, это на ${fmtDur(diff)} позже текущей ${stepWord} (${fmtClock(ref)}).${next}${final}`,
       });
     } else if (diff <= -25) {
       cards.push({
-        title: 'Отбой раньше цели',
-        text: `Средний отбой — ${fmtClock(s.avgBedClock)}, на ${fmtDur(-diff)} раньше цели. Отличный запас — главное, не сдвигай подъём сильно позже на выходных.`,
+        title: `Отбой раньше ${stepWord}`,
+        text: `Средний отбой — ${fmtClock(s.avgBedClock)}, на ${fmtDur(-diff)} раньше ${stepWord} (${fmtClock(ref)}). Хороший запас — не сдвигай подъём сильно позже на выходных.`,
       });
     } else {
       cards.push({
-        title: 'Отбой близко к цели',
-        text: `Средний отбой — ${fmtClock(s.avgBedClock)} при цели ${fmtClock(targetBed)}. Ритм уже почти совпадает с планом — закрепляй.`,
+        title: `Отбой близко к ${stepWord}`,
+        text: `Средний отбой — ${fmtClock(s.avgBedClock)} при ${stepWord} ${fmtClock(ref)}. Ритм совпадает с планом — закрепляй.`,
       });
     }
   }
 
-  // 3. Регулярность подъёма
+  // c) Регулярность подъёма
   if (s.stdWakeMin !== null) {
     if (s.stdWakeMin > 40) {
       cards.push({
         title: 'Подъём плавает',
-        text: `Разброс подъёма — примерно ±${Math.round(s.stdWakeMin)} мин. Фиксированный подъём в ${wakeStr} семь дней в неделю — самый сильный рычаг: через несколько дней организм сам начнёт хотеть спать раньше.`,
+        text: `Разброс подъёма — примерно ±${Math.round(s.stdWakeMin)} мин (${periodName}). Фиксированный подъём в ${fmtClock(plan.anchorClock)} семь дней в неделю — самый сильный рычаг: через несколько дней организм сам начнёт хотеть спать раньше.`,
       });
     } else {
       cards.push({
         title: 'Подъём стабильный',
-        text: `Подъём держится в пределах ±${Math.max(5, Math.round(s.stdWakeMin))} мин — это уже работает на тебя. На фоне стабильного утра легче сдвигать отбой.`,
+        text: `Подъём держится в пределах ±${Math.max(5, Math.round(s.stdWakeMin))} мин (${periodName}) — это уже работает на тебя.`,
       });
     }
   }
 
-  // 4. Длительность против цели
-  if (s.avgSleepMin !== null && s.avgSleepMin < targetSleep - 40) {
-    cards.push({
-      title: 'Спишь меньше цели',
-      text: `В среднем ${fmtDur(s.avgSleepMin)} против цели ${fmtDur(targetSleep)} — не хватает ${fmtDur(targetSleep - s.avgSleepMin)}. Если подъём в ${wakeStr} неприкосновенен, единственный резерв — более ранний отбой.`,
-    });
-  }
-
-  // 5. Долгое засыпание
+  // d) Засыпание
   if (s.avgLatency !== null && s.avgLatency > 30) {
     cards.push({
-      title: 'Долго засыпаешь',
-      text: `От «лёг» до «уснул» в среднем ${Math.round(s.avgLatency)} мин. Попробуй правило 20 минут: не спится — встань, тусклый свет, без экрана, вернись, когда потянет в сон. И не лежи в кровати днём и вечером вне сна.`,
+      title: 'Засыпание дольше 30 минут',
+      text: `От «лёг» до «уснул» в среднем ${Math.round(s.avgLatency)} мин (${periodName}). Правило 20 минут: не спится — встань, тусклый свет, без экрана, вернись, когда потянет в сон. И не лежи в кровати вне сна.`,
     });
   }
 
-  // 6. Низкая эффективность при нормальном засыпании
+  // e) Низкая эффективность при нормальном засыпании
   if (s.avgEfficiency !== null && s.avgEfficiency < 85 && !(s.avgLatency > 45)) {
     cards.push({
-      title: 'Много времени в постели без сна',
-      text: `Эффективность сна — ${Math.round(s.avgEfficiency)}% (сон / время в постели). Чем дольше лежишь без сна, тем хуже закрепляется связь «кровать = сон». Ложись, когда действительно хочется спать, а не заранее «на всякий случай».`,
+      title: 'Эффективность сна ниже 85%',
+      text: `${Math.round(s.avgEfficiency)}% (сон / время в постели) за ${periodName}. Чем дольше лежишь без сна, тем хуже закрепляется связь «кровать = сон». Ложись, когда действительно хочется спать.`,
     });
   }
 
-  // 7. Экран вечером
+  // f) Экран перед сном
   if (s.avgScreenMin !== null && s.avgScreenMin >= 45) {
-    const scr = s.rows.map(r => numOrNull(r.n.evening && r.n.evening.screenMin));
-    const qual = s.rows.map(r => numOrNull(r.n.morning && r.n.morning.quality));
-    const c = pearson(scr, qual);
-    let extra = '';
-    if (c && c.n >= 5 && c.r <= -0.35) {
-      extra = ` И по твоим записям видно: чем больше экран вечером, тем ниже оценка сна (r = ${fmtDec(c.r, 2).replace('-', '−')}).`;
-    }
+    const corrs = correlations(nights, settings);
+    const linked = corrs.some(c => c.key === 'screen_quality' || c.key === 'screen_sleep' || c.key === 'screen_latency');
+    const extra = linked ? ' По твоим записям это уже связано с качеством/длительностью сна — проверь экспериментом.' : '';
     cards.push({
-      title: 'Экран вечером',
-      text: `В среднем ${fmtDur(s.avgScreenMin)} за экраном вечером.${extra} Эксперимент на неделю: за 60 минут до отбоя телефон — на зарядку в другую комнату.`,
+      title: 'Экран перед сном',
+      text: `В среднем ${fmtDur(s.avgScreenMin)} за экраном в последние два часа перед сном.${extra} Эксперимент на неделю: за 60 минут до отбоя телефон — на зарядку в другую комнату.`,
     });
   }
 
-  // 8. Стресс
+  // g) Стресс
   if (s.avgStress !== null && s.avgStress >= 3.5) {
     cards.push({
-      title: 'Вечер проходит напряжённо',
-      text: `Средний стресс за день — ${fmtDec(s.avgStress, 1)} из 5. Добавь 10 минут «выключения» до отбоя: выписать дела на завтра, медленное дыхание (вдох 4 с — выдох 6 с) или короткая прогулка.`,
+      title: `Стресс за день: ${fmtDec(s.avgStress, 1)} из 5`,
+      text: 'Добавь 10 минут «выключения» до отбоя: выписать дела на завтра, медленное дыхание (вдох 4 с — выдох 6 с) или короткая прогулка.',
     });
   }
 
-  // 9. Низкое качество
+  // h) Качество
   if (s.avgQuality !== null && s.avgQuality <= 2.6) {
     cards.push({
-      title: 'Качество сна хромает',
-      text: `Средняя оценка — ${fmtDec(s.avgQuality, 1)} из 5. Посмотри, что стоит перед сном: экран, кофеин после обеда, тяжёлая еда или недосып. Начни с одного изменения за раз.`,
+      title: `Оценка качества сна: ${fmtDec(s.avgQuality, 1)} из 5`,
+      text: `Средняя за ${periodName}. Посмотри, что стоит перед сном: экран, кофеин после обеда, тяжёлая еда или недосып. Начни с одного изменения за раз.`,
     });
   }
 
@@ -534,4 +981,125 @@ export function buildAdvice(nights, settings, refDateStr) {
     });
   }
   return cards.slice(0, 6);
+}
+
+// ---------- Фокус на 7 ночей (n-of-1) ----------
+
+export const FOCUS_PRESETS = [
+  {
+    key: 'screen_off',
+    title: 'Телефон на зарядку в другой комнате',
+    short: 'Телефон в другой комнате',
+    desc: 'За 60 минут до отбоя телефон — на зарядку подальше от кровати.',
+  },
+  {
+    key: 'wake_anchor',
+    title: 'Подъём в 09:00 без исключений',
+    short: 'Подъём в 09:00',
+    desc: 'Вставать в 09:00 все 7 дней, даже после поздней ночи.',
+  },
+  {
+    key: 'caffeine_cut',
+    title: 'Без кофеина после 16:00',
+    short: 'Без кофеина после 16:00',
+    desc: 'Кофе, крепкий чай и энергетики — только до 16:00.',
+  },
+  {
+    key: 'wind_down',
+    title: '10 минут без экрана перед сном',
+    short: '10 минут без экрана',
+    desc: 'Перед сном — книга, дыхание или просто тишина без телефона.',
+  },
+  {
+    key: 'nap_limit',
+    title: 'Дневной сон не дольше 20 минут',
+    short: 'Дневной сон до 20 минут',
+    desc: 'И не позже 15:00. Лучше обойтись без него.',
+  },
+];
+
+export function focusPreset(key) {
+  return FOCUS_PRESETS.find(p => p.key === key) || null;
+}
+
+export function daysBetween(fromDate, toDate) {
+  return Math.round((parseLocalDate(toDate) - parseLocalDate(fromDate)) / DAY);
+}
+
+function focusStatsOf(list) {
+  const metrics = list.map(n => ({ n, m: nightMetrics(n) }));
+  const qualities = list
+    .map(n => (n.morning && n.morning.quality !== undefined && n.morning.quality !== null && n.morning.quality !== ''
+      ? Number(n.morning.quality)
+      : null))
+    .filter(v => v !== null && Number.isFinite(v));
+  const bedClocks = list.map(n => modClock(clockOf(n.bedAt)));
+  return {
+    count: list.length,
+    medianLatency: median(metrics.map(x => x.m.latency)),
+    medianSleepMin: median(metrics.map(x => x.m.sleepMin)),
+    medianEfficiency: median(metrics.map(x => x.m.efficiency)),
+    medianQuality: qualities.length ? median(qualities) : null,
+    medianBedClock: bedClocks.length ? modClock(median(bedClocks)) : null,
+    phoneNights: metrics.filter(x => x.m.phoneEvents > 0).length,
+  };
+}
+
+export function computeFocusResult(focus, nights, refDateStr) {
+  if (!focus) return null;
+  const preset = focusPreset(focus.key) || { title: focus.key, short: focus.key, desc: '' };
+  const startDate = focus.startDate;
+  const endDate = focus.endDate;
+  const list = Array.isArray(nights) ? nights : [];
+
+  const elapsedNights = clamp(daysBetween(startDate, refDateStr) + 1, 0, 7);
+
+  const experimentNights = list.filter(n => n.date >= startDate && n.date <= endDate);
+  const expCount = experimentNights.length;
+  const baseFrom = addDays(startDate, -7);
+  const baseTo = addDays(startDate, -1);
+  const baselineNights = list.filter(n => n.date >= baseFrom && n.date <= baseTo);
+
+  const done = refDateStr > endDate || list.some(n => n.date === endDate);
+
+  const followedCount = experimentNights.filter(n => n.focus && n.focus.key === focus.key && n.focus.followed === true).length;
+  const notFollowedCount = experimentNights.filter(n => n.focus && n.focus.key === focus.key && n.focus.followed === false).length;
+  const answeredCount = followedCount + notFollowedCount;
+
+  const base = baselineNights.length ? focusStatsOf(baselineNights) : null;
+  const exp = expCount ? focusStatsOf(experimentNights) : null;
+
+  const enough = followedCount >= 5 && expCount >= 4 && baselineNights.length >= 3;
+
+  let deltas = null;
+  if (base && exp) {
+    deltas = {
+      latency: exp.medianLatency - base.medianLatency,
+      sleepMin: exp.medianSleepMin - base.medianSleepMin,
+      efficiency: exp.medianEfficiency - base.medianEfficiency,
+      quality: (exp.medianQuality !== null && base.medianQuality !== null)
+        ? exp.medianQuality - base.medianQuality
+        : null,
+      phoneNights: exp.phoneNights - base.phoneNights,
+      bedClock: signedClockDiff(exp.medianBedClock, base.medianBedClock),
+    };
+  }
+
+  return {
+    key: focus.key,
+    preset,
+    startDate,
+    endDate,
+    done,
+    elapsedNights,
+    experimentNightsCount: expCount,
+    baselineNightsCount: baselineNights.length,
+    followedCount,
+    notFollowedCount,
+    answeredCount,
+    enough,
+    baseline: base,
+    experiment: exp,
+    deltas,
+  };
 }

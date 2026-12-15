@@ -13,8 +13,13 @@ import {
   targetBedtimeMin, expectedWakeDate, signedClockDiff,
   buildManualTimes, buildSessionTimes, validateTimes,
   nightMetrics, circularMean, circularStd,
-  summarize, pearson, correlations, correlationStrength,
+  summarize, pearson, spearman, corrPValue, correlations, correlationStrength,
+  CORR_MIN_N, CORR_MIN_R, CORR_MAX_P, CORR_PRELIMINARY_N,
+  BASELINE_NIGHTS, STEP_MIN, GOOD_STREAK, BAD_STREAK, LATENCY_GOOD,
+  SE_GOOD_WASO, SE_GOOD_NO_WASO, MIN_WINDOW, MAX_WINDOW,
+  computeStepPlan,
   buildAdvice,
+  FOCUS_PRESETS, focusPreset, daysBetween, computeFocusResult,
 } from '../js/stats.js';
 
 // ---------- Вспомогательные функции тестов ----------
@@ -59,6 +64,22 @@ const MINUS = '\u2212'; // типографский минус, который �
 /** Ночь, собранная ручным вводом (date — дата подъёма). */
 function manualNight(date, bedClock, sleepClock, wakeClock, extra = {}) {
   return { date, ...buildManualTimes(date, bedClock, sleepClock, wakeClock), ...extra };
+}
+
+/** Ночь с отбоем 23:00, засыпанием 23:30 и сырым сном ровно sleepMin минут. */
+function nightWithSleep(date, sleepMin, extra = {}) {
+  const sleepClock = 23 * 60 + 30;
+  const wakeClock = (sleepClock + sleepMin) % 1440;
+  return manualNight(date, 23 * 60, sleepClock, wakeClock, extra);
+}
+
+/** Ночь из точных длительностей (минуты могут быть дробными): отбой в 00:00 дня date. */
+function syntheticNight(date, bedClock, latencyMin, rawSleepMin, extra = {}) {
+  const base = parseLocalDate(date);
+  const bed = new Date(base.getTime() + bedClock * MIN);
+  const sleep = new Date(bed.getTime() + latencyMin * MIN);
+  const wake = new Date(sleep.getTime() + rawSleepMin * MIN);
+  return { date, bedAt: bed.toISOString(), sleepAt: sleep.toISOString(), wakeAt: wake.toISOString(), ...extra };
 }
 
 // ============================================================
@@ -880,66 +901,255 @@ function corrNight(date, screenMin, latencyMin, quality) {
   };
 }
 
-test('correlations: меньше 5 ночей или слабые данные → пустой массив', () => {
-  // 4 ночи с сильной связью — недостаточно (нужно ≥ 5).
+test('spearman: монотонная связь ±1, средние ранги при связях, null при малой выборке/без вариации', () => {
+  const pos = spearman([1, 2, 3, 4, 5], [10, 20, 30, 40, 50]);
+  assert.equal(pos.n, 5);
+  closeTo(pos.r, 1, 1e-12);
+
+  const neg = spearman([1, 2, 3, 4, 5], [50, 40, 30, 20, 10]);
+  assert.equal(neg.n, 5);
+  closeTo(neg.r, -1, 1e-12);
+
+  // Нелинейная, но строго монотонная связь.
+  closeTo(spearman([1, 2, 3, 4, 5], [1, 4, 9, 16, 25]).r, 1, 1e-12);
+  closeTo(spearman([1, 2, 3, 4, 5], [-1, -8, -27, -64, -125]).r, -1, 1e-12);
+
+  // Средние ранги при связях: x = [1, 2, 2, 3] → ранги [1, 2.5, 2.5, 4], y = [1, 2, 3, 4].
+  const tied = spearman([1, 2, 2, 3], [1, 2, 3, 4]);
+  assert.equal(tied.n, 4);
+  closeTo(tied.r, Math.sqrt(0.9), 1e-12);
+
+  // Одинаковые связки в обеих переменных → ранговая корреляция 1.
+  closeTo(spearman([1, 2, 2, 3, 4, 4], [10, 20, 20, 30, 40, 40]).r, 1, 1e-12);
+
+  // Нет вариации или мало данных → null.
+  assert.equal(spearman([1, 2], [2, 4]), null);
+  assert.equal(spearman([1, 1, 1], [1, 2, 3]), null);
+  assert.equal(spearman([1, 2, 3], [5, 5, 5]), null);
+  assert.equal(spearman([], []), null);
+
+  // Пары с null/undefined/NaN отбрасываются, n считается по валидным.
+  const sparse = spearman([1, null, 3, 4, 5], [2, 4, NaN, 8, 10]);
+  assert.equal(sparse.n, 3);
+  closeTo(sparse.r, 1, 1e-12);
+  assert.equal(spearman([1, 2, null, 3], [2, 4, 6, null]), null);
+});
+
+test('corrPValue: двусторонние p-значения через неполную бета-функцию', () => {
+  closeTo(corrPValue(0.7646, 10), 0.01, 0.002, 'n=10, r=0.7646');
+  closeTo(corrPValue(0.5614, 20), 0.01, 0.002, 'n=20, r=0.5614');
+  closeTo(corrPValue(-0.7646, 10), 0.01, 0.002, 'симметрия по знаку');
+  closeTo(corrPValue(-0.5614, 20), 0.01, 0.002);
+
+  const p06 = corrPValue(0.6, 10);
+  assert.ok(p06 > 0.06 && p06 < 0.07, `r=0.6, n=10 → p ≈ 0.0667, получено ${p06}`);
+  assert.ok(p06 > CORR_MAX_P);
+
+  const p035 = corrPValue(0.35, 5);
+  assert.ok(p035 > 0.5, `r=0.35, n=5 → p > 0.5, получено ${p035}`);
+
+  assert.equal(corrPValue(1, 10), 0);
+  assert.equal(corrPValue(-1, 10), 0);
+  assert.equal(corrPValue(0, 10), 1);
+  assert.equal(corrPValue(0.5, 2), 1);
+  assert.equal(corrPValue(0.5, 1), 1);
+  assert.equal(corrPValue(0.5, 0), 1);
+  assert.equal(corrPValue(2, 10), 1, '|r| > 1 — некорректное значение → 1');
+  assert.equal(corrPValue(1, 2), 1, 'n < 3 → 1 даже при |r| = 1');
+});
+
+test('correlations: пороги n ≥ 10, |r| ≥ 0.6, p < 0.01 — малые и слабые выборки отбрасываются', () => {
+  // Константы порогов.
+  assert.equal(CORR_MIN_N, 10);
+  assert.equal(CORR_MIN_R, 0.6);
+  assert.equal(CORR_MAX_P, 0.01);
+  assert.equal(CORR_PRELIMINARY_N, 14);
+
+  // 4 ночи с сильной связью — недостаточно.
   const four = Array.from({ length: 4 }, (_, i) =>
     corrNight(addDays(REF, -(3 - i)), 30 + i * 30, 10, 5 - i));
   assert.deepEqual(correlations(four), []);
 
-  // 6 ночей, но связь экран↔качество слабая (|r| ≈ 0.29 < 0.35); остальные пары без дисперсии.
-  const screenWeak = [10, 20, 30, 40, 50, 60];
-  const qualityWeak = [1, 5, 1, 5, 1, 5];
-  const weak = screenWeak.map((s, i) => corrNight(addDays(REF, -(5 - i)), s, 10, qualityWeak[i]));
-  const weakPairs = pearson(screenWeak, qualityWeak);
-  assert.ok(Math.abs(weakPairs.r) < 0.35, `подготовка теста: |r| = ${Math.abs(weakPairs.r)}`);
-  assert.deepEqual(correlations(weak), []);
+  // 9 ночей с сильной связью — всё ещё меньше 10.
+  const screen9 = [0, 10, 20, 30, 40, 50, 60, 70, 80];
+  const quality9 = [5, 5, 5, 4, 4, 4, 3, 3, 3];
+  const nine = screen9.map((s, i) => corrNight(addDays(REF, -(8 - i)), s, 10, quality9[i]));
+  assert.deepEqual(correlations(nine), []);
 
-  // 6 ночей без необязательных полей вообще — пустой массив, без исключений.
-  const plain = Array.from({ length: 6 }, (_, i) =>
-    manualNight(addDays(REF, -(5 - i)), 23 * 60, 23 * 60 + 10, 7 * 60));
+  // 10 ночей, r ≈ 0.6: |r| проходит порог 0.6, но p ≈ 0.067 > 0.01 → связь не выводится.
+  const xs = Array.from({ length: 10 }, (_, i) => i * 10);
+  const xc = xs.map(x => x - 45);
+  const z = xc.map(v => v * v - 825);
+  const b = Math.sqrt((0.64 * 8250) / (0.36 * 5280000));
+  const ys = xc.map((v, i) => 100 + v + b * z[i]);
+  closeTo(pearson(xs, ys).r, 0.6, 1e-9, 'подготовка: r должен быть ровно 0.6');
+  const nights06 = xs.map((x, i) => {
+    const date = addDays(REF, -(9 - i));
+    const bed = new Date(parseLocalDate(date).getTime() - 60 * MIN); // 23:00 предыдущего дня
+    const sleep = new Date(bed.getTime() + ys[i] * MIN);
+    const wake = new Date(sleep.getTime() + 480 * MIN);
+    return {
+      date,
+      bedAt: bed.toISOString(),
+      sleepAt: sleep.toISOString(),
+      wakeAt: wake.toISOString(),
+      evening: { screenMin: x },
+    };
+  });
+  assert.deepEqual(correlations(nights06), []);
+
+  // Нет необязательных полей вообще — пустой массив, без исключений.
+  const plain = Array.from({ length: 12 }, (_, i) =>
+    manualNight(addDays(REF, -(11 - i)), 23 * 60, 23 * 60 + 10, 7 * 60));
   assert.deepEqual(correlations(plain), []);
   assert.deepEqual(correlations([]), []);
 });
 
-test('correlations: сильная отрицательная связь экран↔качество и сортировка по |r|', () => {
-  const screen = [20, 40, 60, 80, 100, 120, 140];
-  const latency = [10, 45, 20, 55, 25, 70, 40];
-  const quality = [5, 5, 4, 4, 3, 2, 1];
-  const nights = screen.map((s, i) => corrNight(addDays(REF, -(6 - i)), s, latency[i], quality[i]));
+test('correlations: сильная связь на 14 ночах, группы с count ≥ 3, preliminary=false', () => {
+  const screen = Array.from({ length: 14 }, (_, i) => i * 10);
+  const quality = [5, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 1, 1];
+  const nights = screen.map((s, i) => corrNight(addDays(REF, -(13 - i)), s, 10, quality[i]));
 
   const res = correlations(nights);
-
-  // Ожидаем две связи: screen_quality (сильная, отрицательная) и screen_latency (положительная, заметно слабее).
-  assert.equal(res.length, 2);
-  assert.deepEqual(res.map(c => c.key), ['screen_quality', 'screen_latency']);
-
+  assert.equal(res.length, 1);
   const sq = res[0];
   assert.equal(sq.key, 'screen_quality');
-  assert.equal(sq.x, 'Экран вечером');
+  assert.equal(sq.x, 'Экран перед сном');
   assert.equal(sq.y, 'Качество сна');
-  assert.equal(sq.n, 7);
-  assert.ok(sq.r < -0.9, `r должен быть сильно отрицательным, получено ${sq.r}`);
-  closeTo(sq.r, pearson(screen, quality).r, 1e-12);
-  // Текст сообщает о снижении/ухудшении качества при росте экрана.
-  assert.match(sq.text, /ниже|сниж/i);
-  assert.match(sq.text, /экран/i);
-  assert.match(sq.text, /оценк/i);
+  assert.equal(sq.n, 14);
+  assert.ok(sq.r < -0.9, `ожидалась сильная отрицательная связь, получено r=${sq.r}`);
+  closeTo(sq.r, spearman(screen, quality).r, 1e-12);
+  assert.ok(sq.p < 0.01, `p=${sq.p}`);
+  assert.equal(sq.strength, 'сильная');
+  assert.equal(sq.preliminary, false);
+  assert.equal(sq.text, 'Чем больше экран перед сном, тем ниже оценка сна.');
 
-  const sl = res[1];
-  assert.equal(sl.key, 'screen_latency');
-  assert.equal(sl.n, 7);
-  assert.ok(sl.r > 0.35 && sl.r < 0.9, `r должен быть умеренно положительным, получено ${sl.r}`);
-  assert.match(sl.text, /дольше засыпаешь/i);
+  assert.ok(Array.isArray(sq.groups) && sq.groups.length === 2);
+  const ga = sq.groups.find(g => g.label === 'Экран до 30 мин');
+  const gb = sq.groups.find(g => g.label === 'Экран от 1 часа');
+  assert.ok(ga && gb);
+  assert.equal(ga.count, 4);
+  assert.equal(gb.count, 8);
+  closeTo(ga.avg, (5 + 5 + 5 + 4) / 4, 1e-12);
+  assert.equal(ga.avgText, '4,8 из 5');
+  closeTo(gb.avg, (3 + 3 + 3 + 2 + 2 + 2 + 1 + 1) / 8, 1e-12);
+  assert.equal(gb.avgText, '2,1 из 5');
+});
 
-  // Сортировка по убыванию |r|.
-  for (let i = 1; i < res.length; i++) {
-    assert.ok(Math.abs(res[i - 1].r) >= Math.abs(res[i].r), 'результаты должны быть отсортированы по |r| по убыванию');
-  }
-  // Все возвращённые связи проходят пороги: n ≥ 5 и |r| ≥ 0.35.
+test('correlations: 10–13 ночей → preliminary=true', () => {
+  const screen = Array.from({ length: 12 }, (_, i) => i * 10);
+  const quality = [5, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2];
+  const nights = screen.map((s, i) => corrNight(addDays(REF, -(11 - i)), s, 10, quality[i]));
+
+  const res = correlations(nights);
+  assert.equal(res.length, 1);
+  const sq = res[0];
+  assert.equal(sq.key, 'screen_quality');
+  assert.equal(sq.n, 12);
+  assert.ok(sq.p < CORR_MAX_P);
+  assert.ok(Math.abs(sq.r) >= CORR_MIN_R);
+  assert.equal(sq.preliminary, true);
+  assert.ok(Array.isArray(sq.groups) && sq.groups.length === 2);
+  for (const g of sq.groups) assert.ok(g.count >= 3);
+});
+
+test('correlations: группы меньше 3 ночей отбрасываются; groups=null', () => {
+  const screen = [10, 20, 40, 50, 60, 70, 80, 90, 100, 110];
+  const sleeps = [535, 530, 520, 515, 510, 505, 500, 495, 490, 485];
+  const nights = screen.map((s, i) => {
+    const date = addDays(REF, -(9 - i));
+    const bed = 23 * 60;
+    const sleepClock = 23 * 60 + 10;
+    const wakeClock = (sleepClock + sleeps[i]) % 1440;
+    return manualNight(date, bed, sleepClock, wakeClock, { evening: { screenMin: s } });
+  });
+
+  const res = correlations(nights);
+  assert.equal(res.length, 1);
+  const ss = res[0];
+  assert.equal(ss.key, 'screen_sleep');
+  assert.equal(ss.x, 'Экран перед сном');
+  assert.equal(ss.y, 'Длительность сна');
+  assert.equal(ss.n, 10);
+  assert.ok(ss.r < -0.99, `r=${ss.r}`);
+  assert.equal(ss.preliminary, true);
+  assert.equal(ss.groups, null, 'в группе «Экран до 30 мин» всего 2 ночи (< 3) → groups = null');
+  assert.equal(ss.text, 'Чем больше экран перед сном, тем короче сон.');
+});
+
+test('correlations: группы по отбою зависят от settings, по умолчанию цель 00:45', () => {
+  const bedRels = [300, 315, 330, 345, 360, 465, 480, 495, 510, 525];
+  const sleeps = [560, 552, 544, 536, 528, 520, 512, 504, 496, 488];
+  const nights = bedRels.map((rel, i) => {
+    const date = addDays(REF, -(9 - i));
+    const bedClock = (rel + 1080) % 1440;
+    const sleepClock = (bedClock + 10) % 1440;
+    const wakeClock = (sleepClock + sleeps[i]) % 1440;
+    return manualNight(date, bedClock, sleepClock, wakeClock);
+  });
+
+  // Без settings используются значения по умолчанию: цель отбоя 00:45 (targetBedRel = 405).
+  const res = correlations(nights);
+  assert.equal(res.length, 1);
+  const bs = res[0];
+  assert.equal(bs.key, 'bed_sleep');
+  assert.equal(bs.x, 'Время отбоя');
+  assert.equal(bs.y, 'Длительность сна');
+  assert.equal(bs.n, 10);
+  assert.ok(bs.r < -0.9, `r=${bs.r}`);
+  assert.ok(bs.p < CORR_MAX_P);
+  assert.ok(Array.isArray(bs.groups) && bs.groups.length === 2);
+  const early = bs.groups.find(g => g.label === 'Лёг до ступени');
+  const late = bs.groups.find(g => g.label === 'Лёг на час позже ступени');
+  assert.equal(early.count, 5);
+  assert.equal(late.count, 5);
+  closeTo(early.avg, 544, 1e-12);
+  closeTo(late.avg, 504, 1e-12);
+  assert.equal(early.avgText, '9 ч 4 мин');
+  assert.equal(late.avgText, '8 ч 24 мин');
+
+  // Другая цель отбоя (10:00 → цель 01:45, targetBedRel = 465): группа B получает 1 ночь → groups = null.
+  const res2 = correlations(nights, { ...SETTINGS, targetWake: '10:00' });
+  assert.equal(res2.length, 1);
+  assert.equal(res2[0].groups, null);
+});
+
+test('correlations: сортировка по |r| убыв. и структура элемента', () => {
+  // Две сильные связи: экран ↔ качество (ordinal, spearman) и экран ↔ длительность сна (pearson).
+  // 14 ночей; экран растёт, качество падает, сон сокращается.
+  const screen = Array.from({ length: 14 }, (_, i) => i * 10);
+  const quality = [5, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 1, 1];
+  const nights = screen.map((s, i) => {
+    const date = addDays(REF, -(13 - i));
+    const bed = 23 * 60;
+    const sleepClock = 23 * 60 + 10;
+    const sleepMin = 560 - i * 4;
+    const wakeClock = (sleepClock + sleepMin) % 1440;
+    return manualNight(date, bed, sleepClock, wakeClock, {
+      morning: { quality: quality[i] },
+      evening: { screenMin: s },
+    });
+  });
+
+  const res = correlations(nights);
+  const keys = res.map(c => c.key);
+  assert.ok(keys.includes('screen_sleep') && keys.includes('screen_quality'), keys.join(', '));
+  assert.equal(res.length, 3);
   for (const c of res) {
-    assert.ok(c.n >= 5, `${c.key}: n=${c.n}`);
-    assert.ok(Math.abs(c.r) >= 0.35, `${c.key}: |r|=${Math.abs(c.r)}`);
-    assert.ok(typeof c.text === 'string' && c.text.length > 0);
+    assert.equal(typeof c.key, 'string');
+    assert.equal(typeof c.x, 'string');
+    assert.equal(typeof c.y, 'string');
+    assert.equal(typeof c.r, 'number');
+    assert.equal(typeof c.n, 'number');
+    assert.equal(typeof c.p, 'number');
+    assert.equal(typeof c.text, 'string');
+    assert.ok(c.strength === 'сильная' || c.strength === 'заметная' || c.strength === 'умеренная');
+    assert.equal(c.preliminary, c.n < CORR_PRELIMINARY_N);
+    assert.ok(c.groups === null || Array.isArray(c.groups));
+    assert.ok(c.n >= CORR_MIN_N && Math.abs(c.r) >= CORR_MIN_R && c.p < CORR_MAX_P);
+  }
+  for (let i = 1; i < res.length; i++) {
+    assert.ok(Math.abs(res[i - 1].r) >= Math.abs(res[i].r), 'сортировка по |r| убыв.');
   }
 });
 
@@ -956,11 +1166,14 @@ test('correlationStrength: пороги силы связи', () => {
 // 13. buildAdvice
 // ============================================================
 
-test('buildAdvice: без данных или с одной ночью → одна вводная карточка', () => {
+test('buildAdvice: baseline (0–4 ночи) → одна карточка «Сбор базы»', () => {
   const empty = buildAdvice([], SETTINGS, REF);
   assert.equal(empty.length, 1);
-  assert.equal(empty[0].title, 'Нужно чуть больше данных');
-  assert.match(empty[0].text, /3–4 ночи/);
+  assert.equal(empty[0].title, 'Сбор базы: 0 из 5 ночей');
+  assert.match(empty[0].text, /Первые 5 ночей просто записывай сон без требований/);
+  assert.match(empty[0].text, /сдвигаться на 15 минут раньше после 3 хороших ночей подряд/);
+  assert.match(empty[0].text, /засыпание ≤30 мин и эффективность ≥85–90%/);
+  assert.match(empty[0].text, /отбой 00:45, подъём 09:00/);
 
   const one = buildAdvice(
     [manualNight(REF, 45, 60, 540, { morning: { quality: 4 }, evening: { stress: 2, screenMin: 20 } })],
@@ -968,10 +1181,38 @@ test('buildAdvice: без данных или с одной ночью → од�
     REF,
   );
   assert.equal(one.length, 1);
+  assert.equal(one[0].title, 'Сбор базы: 1 из 5 ночей');
+  assert.match(one[0].text, /отбой 00:45, подъём 09:00/);
+
+  // 3 ночи с коротким сном → ориентир отбоя сдвигается по базе (сон 360 → окно 390 → отбой 02:30).
+  const three = [0, 1, 2].map(i =>
+    manualNight(addDays(REF, -i), 150, 180, 540, { morning: { quality: 3 }, evening: { stress: 2, screenMin: 20 } }));
+  const cards3 = buildAdvice(three, SETTINGS, REF);
+  assert.equal(cards3.length, 1);
+  assert.equal(cards3[0].title, 'Сбор базы: 3 из 5 ночей');
+  assert.match(cards3[0].text, /отбой 02:30, подъём 09:00/);
+
+  // 4 ночи — всё ещё сбор базы.
+  const four = [0, 1, 2, 3].map(i =>
+    manualNight(addDays(REF, -(3 - i)), 45, 60, 540, { morning: { quality: 4 }, evening: { stress: 2, screenMin: 20 } }));
+  const cards4 = buildAdvice(four, SETTINGS, REF);
+  assert.equal(cards4.length, 1);
+  assert.equal(cards4[0].title, 'Сбор базы: 4 из 5 ночей');
+});
+
+test('buildAdvice: stepwise:false → «Нужно чуть больше данных» без ступеней', () => {
+  const off = { ...SETTINGS, stepwise: false };
+  const empty = buildAdvice([], off, REF);
+  assert.equal(empty.length, 1);
+  assert.equal(empty[0].title, 'Нужно чуть больше данных');
+  assert.match(empty[0].text, /3–4 ночи/);
+
+  const one = buildAdvice([manualNight(REF, 45, 60, 540)], off, REF);
+  assert.equal(one.length, 1);
   assert.equal(one[0].title, 'Нужно чуть больше данных');
 });
 
-test('buildAdvice: проблемный набор — недосып, поздний отбой, плавающий подъём, экран; карточек ≤ 6', () => {
+test('buildAdvice: проблемный набор — shortfall, подъём плавает, засыпание, экран, стресс; лимит 6 карточек, без старых заголовков', () => {
   const badBed = [175, 180, 185, 178, 182, 183, 177]; // около 03:00
   const badLat = [55, 65, 60, 70, 50, 65, 60];        // среднее ≈ 61 мин
   const badWake = [540, 660, 540, 660, 540, 660, 540]; // 09:00 / 11:00 → разброс ≈ ±60 мин
@@ -986,54 +1227,104 @@ test('buildAdvice: проблемный набор — недосып, позд�
 
   // Проверка входных условий теста (независимо от buildAdvice).
   const s7 = summarize(badNights, 7, 480, REF);
-  assert.ok(s7.debtMin > 90, `долг сна должен быть > 90, получено ${s7.debtMin}`);
+  assert.ok(s7.shortfallMin > 60, `shortfallMin должен быть > 60, получено ${s7.shortfallMin}`);
   assert.ok(s7.avgLatency > 45, `средняя латентность > 45, получено ${s7.avgLatency}`);
   assert.ok(s7.avgSleepMin < 440, `средний сон < 440, получено ${s7.avgSleepMin}`);
   assert.ok(s7.avgScreenMin >= 45);
   assert.ok(s7.avgStress >= 3.5);
   assert.ok(s7.avgQuality <= 2.6);
   assert.ok(s7.stdWakeMin > 40, `разброс подъёма > 40, получено ${s7.stdWakeMin}`);
-  assert.ok(Math.abs(signedClockDiff(s7.avgBedClock, 45) - 135) < 20);
+
+  const plan = computeStepPlan(badNights, SETTINGS, REF);
+  assert.equal(plan.enabled, true);
+  assert.equal(plan.phase, 'stepping');
+  assert.equal(plan.bedClock, 180, 'отбой текущей ступени 03:00');
+  assert.equal(plan.totalSteps, 9);
 
   const cards = buildAdvice(badNights, SETTINGS, REF);
   assert.ok(Array.isArray(cards));
   assert.ok(cards.length > 0 && cards.length <= 6, `карточек должно быть ≤ 6, получено ${cards.length}`);
-  assert.equal(cards.length, 6);
+  assert.equal(cards.length, 6, '7 условий срабатывают, но лимит — 6 карточек');
 
   const titles = cards.map(c => c.title);
   assert.deepEqual(titles, [
-    'Накопился недосып',
-    'Отбой позже цели',
+    'Сон за неделю ниже ориентира',
+    'Отбой близко к ступени',
     'Подъём плавает',
-    'Спишь меньше цели',
-    'Долго засыпаешь',
-    'Экран вечером',
+    'Засыпание дольше 30 минут',
+    'Экран перед сном',
+    'Стресс за день: 4,2 из 5',
   ]);
+
+  // Старых заголовков быть не должно.
+  const oldTitles = [
+    'Накопился недосып', 'Сна достаточно', 'Отбой позже цели', 'Отбой раньше цели',
+    'Отбой близко к цели', 'Спишь меньше цели', 'Долго засыпаешь',
+    'Много времени в постели без сна', 'Экран вечером', 'Вечер проходит напряжённо',
+    'Качество сна хромает',
+  ];
+  for (const old of oldTitles) assert.ok(!titles.includes(old), `старый заголовок «${old}» не должен появляться`);
+  assert.ok(!titles.some(t => /Отбой (позже|раньше|близко к) цели/.test(t)));
 
   const byTitle = Object.fromEntries(cards.map(c => [c.title, c.text]));
 
-  // Недосып: упоминает долг и цель 8 ч.
-  assert.match(byTitle['Накопился недосып'], /не хватило/i);
-  assert.match(byTitle['Накопился недосып'], /8 ч/);
+  // Shortfall: упоминает недобор, ориентир 8 ч, текущие ступени.
+  assert.match(byTitle['Сон за неделю ниже ориентира'], /За 7 дней по 7 ночей не хватило 15 ч 5 мин до ориентира 8 ч/);
+  assert.match(byTitle['Сон за неделю ниже ориентира'], /сейчас отбой 03:00, подъём 09:00/);
 
-  // Отбой позже цели: средний отбой ~03:00, цель 00:45.
-  assert.match(byTitle['Отбой позже цели'], /03:00/);
-  assert.match(byTitle['Отбой позже цели'], /00:45/);
-  assert.match(byTitle['Отбой позже цели'], /позже цели/);
-  assert.match(byTitle['Отбой позже цели'], /неделю/);
+  // Отбой близко к ступени (средний отбой ~03:00, ступень 03:00).
+  assert.match(byTitle['Отбой близко к ступени'], /Средний отбой — 03:00 при ступени 03:00/);
+  assert.match(byTitle['Отбой близко к ступени'], /Ритм совпадает с планом — закрепляй/);
 
-  // Подъём плавает.
-  assert.match(byTitle['Подъём плавает'], /Разброс подъёма/);
+  // Подъём плавает: ±60 мин и цель подъёма 09:00.
+  assert.match(byTitle['Подъём плавает'], /±60 мин/);
+  assert.match(byTitle['Подъём плавает'], /09:00/);
+  assert.match(byTitle['Подъём плавает'], /7 дней/);
 
-  // Экран вечером: среднее 105 мин = 1 ч 45 мин.
-  assert.match(byTitle['Экран вечером'], /1 ч 45 мин/);
-  assert.match(byTitle['Экран вечером'], /за 60 минут до отбоя/);
+  // Засыпание дольше 30 минут.
+  assert.match(byTitle['Засыпание дольше 30 минут'], /в среднем 61 мин \(7 дней\)/);
+  assert.match(byTitle['Засыпание дольше 30 минут'], /Правило 20 минут/);
+
+  // Экран перед сном: среднее 105 мин = 1 ч 45 мин; надёжных связей на 7 ночах нет → без фразы о связи.
+  assert.match(byTitle['Экран перед сном'], /1 ч 45 мин/);
+  assert.match(byTitle['Экран перед сном'], /за 60 минут до отбоя/);
+  assert.ok(!byTitle['Экран перед сном'].includes('По твоим записям это уже связано'));
 
   // Каждая карточка имеет непустые заголовок и текст.
   for (const c of cards) {
     assert.ok(typeof c.title === 'string' && c.title.length > 0);
     assert.ok(typeof c.text === 'string' && c.text.length > 0);
   }
+});
+
+test('buildAdvice: «Отбой позже ступени» на данных с отбоем 03:00 (латентность 0, TST 360)', () => {
+  // 7 ночей: отбой 03:00, засыпание 03:00 (латентность 0), подъём 09:00 → сон ровно 360 мин.
+  // База: TST 360 → окно 390 → стартовый отбой 02:30; 2 ночи после базы хорошие, но до шага ещё 1 ночь.
+  const nights = Array.from({ length: 7 }, (_, i) =>
+    manualNight(addDays(REF, -(6 - i)), 180, 180, 540, {
+      morning: { quality: 4, mood: 4, energy: 4 },
+      evening: { stress: 2, screenMin: 10, mood: 4, napMin: 0 },
+    }));
+
+  const plan = computeStepPlan(nights, SETTINGS, REF);
+  assert.equal(plan.phase, 'stepping');
+  assert.equal(plan.bedClock, 150, '02:30');
+  assert.equal(plan.stepIndex, 0);
+  assert.equal(plan.totalSteps, 7);
+  assert.equal(plan.nightsGoodStreak, 2);
+  assert.equal(plan.nightsToNext, 1);
+  assert.equal(plan.lastNightGood, true);
+
+  const cards = buildAdvice(nights, SETTINGS, REF);
+  const card = cards.find(c => c.title === 'Отбой позже ступени');
+  assert.ok(card, `ожидалась карточка «Отбой позже ступени»: ${cards.map(c => c.title).join(', ')}`);
+  assert.equal(
+    card.text,
+    'Средний отбой за 7 дней — 03:00, это на 30 мин позже текущей ступени (02:30). '
+    + 'Следующая ступень откроется после 1 хорошей ночи подряд. '
+    + 'Финальная цель — отбой 00:45.',
+  );
+  assert.ok(!cards.some(c => c.title === 'Отбой позже цели'));
 });
 
 test('buildAdvice: высокий стресс и низкое качество дают свои карточки', () => {
@@ -1048,21 +1339,23 @@ test('buildAdvice: высокий стресс и низкое качество 
   const cards = buildAdvice(nights, SETTINGS, REF);
   const titles = cards.map(c => c.title);
 
-  assert.ok(titles.includes('Вечер проходит напряжённо'), `ожидалась карточка про стресс: ${titles.join(', ')}`);
-  assert.ok(titles.includes('Качество сна хромает'), `ожидалась карточка про качество: ${titles.join(', ')}`);
+  assert.ok(titles.includes('Стресс за день: 4,5 из 5'), `ожидалась карточка про стресс: ${titles.join(', ')}`);
+  assert.ok(titles.includes('Оценка качества сна: 2,0 из 5'), `ожидалась карточка про качество: ${titles.join(', ')}`);
   assert.ok(!titles.includes('Накопился недосып'));
   assert.ok(!titles.includes('Экран вечером'));
   assert.deepEqual(titles, [
-    'Отбой близко к цели',
+    'Отбой близко к ступени',
     'Подъём стабильный',
-    'Вечер проходит напряжённо',
-    'Качество сна хромает',
+    'Стресс за день: 4,5 из 5',
+    'Оценка качества сна: 2,0 из 5',
   ]);
 
-  const stress = cards.find(c => c.title === 'Вечер проходит напряжённо');
-  assert.match(stress.text, /4,5 из 5/);
-  const quality = cards.find(c => c.title === 'Качество сна хромает');
-  assert.match(quality.text, /2,0 из 5/);
+  const stress = cards.find(c => c.title === 'Стресс за день: 4,5 из 5');
+  assert.match(stress.text, /Добавь 10 минут «выключения» до отбоя/);
+  assert.match(stress.text, /вдох 4 с — выдох 6 с/);
+  const quality = cards.find(c => c.title === 'Оценка качества сна: 2,0 из 5');
+  assert.match(quality.text, /Средняя за 7 дней/);
+  assert.match(quality.text, /Начни с одного изменения за раз/);
   assert.ok(cards.length <= 6);
 });
 
@@ -1079,38 +1372,90 @@ test('buildAdvice: идеальный стабильный режим → поз
   assert.ok(Array.isArray(cards) && cards.length >= 1 && cards.length <= 6);
 
   const titles = cards.map(c => c.title);
-  assert.deepEqual(titles, ['Отбой близко к цели', 'Подъём стабильный']);
+  assert.deepEqual(titles, ['Отбой близко к ступени', 'Подъём стабильный']);
+  assert.match(cards[0].text, /Средний отбой — 00:45 при ступени 00:45\. Ритм совпадает с планом — закрепляй\./);
+  assert.match(cards[1].text, /Подъём держится в пределах ±5 мин \(7 дней\) — это уже работает на тебя\./);
   for (const c of cards) {
-    assert.ok(!/недосып|позже цели|плавает|меньше цели|Долго засыпаешь|Экран вечером|напряжённо|хромает/i.test(`${c.title} ${c.text}`),
+    assert.ok(!/недосып|позже (цели|ступени)|раньше (цели|ступени)|близко к цели|плавает|меньше цели|Долго засыпаешь|Экран (вечером|перед сном)|напряжённо|хромает|ниже ориентира|больше ориентира|Оценка качества|Стресс за день/i.test(`${c.title} ${c.text}`),
       `не ожидалось проблемной карточки: ${c.title}`);
   }
 
-  // Больше сна, чем в цели (сон 490 мин → избыток 70 мин за неделю) → карточка «Сна достаточно».
+  // Больше сна, чем в ориентире: сон 520 мин (8 ч 40 мин) — на 40 мин больше 8 ч.
   const rested = Array.from({ length: 7 }, (_, i) =>
-    manualNight(addDays(REF, -(6 - i)), 45, 50, 540, {
+    manualNight(addDays(REF, -(6 - i)), 15, 20, 540, {
       morning: { quality: 4.5 },
       evening: { stress: 2, screenMin: 15 },
     }));
   const restedCards = buildAdvice(rested, SETTINGS, REF);
-  assert.ok(restedCards.some(c => c.title === 'Сна достаточно'));
-  assert.ok(restedCards.some(c => c.title === 'Отбой близко к цели'));
-  assert.ok(restedCards.some(c => c.title === 'Подъём стабильный'));
+  const restedTitles = restedCards.map(c => c.title);
+  assert.ok(restedTitles.includes('Сон больше ориентира'), restedTitles.join(', '));
+  assert.ok(restedTitles.includes('Отбой раньше ступени'), restedTitles.join(', '));
+  assert.ok(restedTitles.includes('Подъём стабильный'), restedTitles.join(', '));
+  const more = restedCards.find(c => c.title === 'Сон больше ориентира');
+  assert.match(more.text, /В среднем 8 ч 40 мин — на 40 мин больше ориентира 8 ч\./);
+  assert.match(more.text, /Если качество низкое, дело не в количестве\./);
+  const early = restedCards.find(c => c.title === 'Отбой раньше ступени');
+  assert.match(early.text, /Средний отбой — 00:15, на 30 мин раньше ступени \(00:45\)\./);
+  assert.match(early.text, /не сдвигай подъём сильно позже на выходных/);
   assert.ok(restedCards.length <= 6);
 });
 
 test('buildAdvice: данные только в окне 8–14 дней → используется 14-дневная сводка', () => {
-  // Ночи с 10 по 7 день назад: в 7-дневное окно не попадают, в 14-дневное — попадают.
-  const lateNights = Array.from({ length: 4 }, (_, i) =>
-    manualNight(addDays(REF, -(10 - i)), 180, 240, 540, {
-      morning: { quality: 3 },
-      evening: { stress: 2, screenMin: 20 },
-    }));
+  // 5 ночей всего (чтобы выйти из сбора базы): одна 20 дней назад и четыре с 10 по 7 день назад.
+  // В 7-дневное окно не попадает ни одна, в 14-дневное — четыре.
+  const nights = [
+    manualNight(addDays(REF, -20), 180, 180, 540),
+    ...[7, 8, 9, 10].map(d => manualNight(addDays(REF, -d), 180, 180, 540)),
+  ];
 
-  const cards = buildAdvice(lateNights, SETTINGS, REF);
+  const plan = computeStepPlan(nights, SETTINGS, REF);
+  assert.equal(plan.phase, 'stepping');
+  assert.equal(plan.bedClock, 150, '02:30');
+  assert.equal(plan.nightsToNext, 3);
+
+  const cards = buildAdvice(nights, SETTINGS, REF);
   assert.ok(cards.length >= 1 && cards.length <= 6);
-  const bedtimeCard = cards.find(c => c.title === 'Отбой позже цели');
+  const bedtimeCard = cards.find(c => c.title === 'Отбой позже ступени');
   assert.ok(bedtimeCard, `ожидалась карточка про поздний отбой: ${cards.map(c => c.title).join(', ')}`);
-  assert.match(bedtimeCard.text, /две недели/);
+  assert.match(bedtimeCard.text, /за две недели/);
+  assert.match(bedtimeCard.text, /03:00/);
+  assert.match(bedtimeCard.text, /позже текущей ступени \(02:30\)/);
+  assert.match(bedtimeCard.text, /Следующая ступень откроется после 3 хороших ночей подряд\./);
+  assert.match(bedtimeCard.text, /Финальная цель — отбой 00:45\./);
+});
+
+test('buildAdvice: stepwise:false → карточки про цель, без ступеней и финальной цели', () => {
+  const nights = Array.from({ length: 5 }, (_, i) =>
+    manualNight(addDays(REF, -(4 - i)), 180, 180, 540));
+  const off = { ...SETTINGS, stepwise: false };
+
+  const plan = computeStepPlan(nights, off, REF);
+  assert.equal(plan.enabled, false);
+  assert.equal(plan.phase, 'off');
+
+  const cards = buildAdvice(nights, off, REF);
+  const titles = cards.map(c => c.title);
+  assert.ok(titles.includes('Отбой позже цели'), titles.join(', '));
+  const card = cards.find(c => c.title === 'Отбой позже цели');
+  assert.match(card.text, /Средний отбой за 7 дней — 03:00, это на 2 ч 15 мин позже текущей цели \(00:45\)\.$/);
+  assert.ok(!/ступен/i.test(card.text));
+  assert.ok(!titles.includes('Отбой позже ступени'));
+});
+
+test('buildAdvice: «Экран перед сном» добавляет фразу о надёжной связи из correlations', () => {
+  const screen = Array.from({ length: 14 }, (_, i) => i * 10);
+  const quality = [5, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 1, 1];
+  const nights = screen.map((s, i) => corrNight(addDays(REF, -(13 - i)), s, 10, quality[i]));
+
+  const corrs = correlations(nights, SETTINGS);
+  assert.ok(corrs.some(c => c.key === 'screen_quality' && !c.preliminary));
+
+  const cards = buildAdvice(nights, SETTINGS, REF);
+  const screenCard = cards.find(c => c.title === 'Экран перед сном');
+  assert.ok(screenCard, `ожидалась карточка про экран: ${cards.map(c => c.title).join(', ')}`);
+  assert.match(screenCard.text, /В среднем 1 ч 40 мин за экраном в последние два часа перед сном\./);
+  assert.match(screenCard.text, /По твоим записям это уже связано с качеством\/длительностью сна — проверь экспериментом\./);
+  assert.match(screenCard.text, /Эксперимент на неделю: за 60 минут до отбоя телефон — на зарядку в другую комнату\./);
 });
 
 test('buildAdvice + summarize: ночь с отбоем 00:30 из buildManualTimes обрабатывается корректно', () => {
@@ -1157,14 +1502,766 @@ test('buildAdvice + summarize: ночь с отбоем 00:30 из buildManualTi
   assert.equal(s3.consistency, 100);
   closeTo(s3.debtMin, 3 * (480 - 495), 1e-9);
 
-  // И buildAdvice на этой ночи не падает (одна ночь → вводная карточка).
+  // И buildAdvice на этой ночи не падает (одна ночь → карточка сбора базы).
   const cards = buildAdvice([n], SETTINGS, REF);
   assert.equal(cards.length, 1);
-  assert.equal(cards[0].title, 'Нужно чуть больше данных');
+  assert.equal(cards[0].title, 'Сбор базы: 1 из 5 ночей');
 
-  // И на трёх таких ночах buildAdvice тоже не падает.
+  // На трёх таких ночах — всё ещё сбор базы (3 из 5).
   const cards3 = buildAdvice(three, SETTINGS, REF);
-  assert.ok(Array.isArray(cards3) && cards3.length >= 1 && cards3.length <= 6);
+  assert.equal(cards3.length, 1);
+  assert.equal(cards3[0].title, 'Сбор базы: 3 из 5 ночей');
+  assert.match(cards3[0].text, /отбой 00:45, подъём 09:00/);
+});
+
+// ============================================================
+// 14. Честные метрики: WASO и shortfallMin
+// ============================================================
+
+test('nightMetrics: WASO вычитается из TST и эффективности; hasWaso различает ответ 0 и отсутствие ответа', () => {
+  const base = {
+    bedAt: local(2026, 12, 16, 1, 0).toISOString(),
+    sleepAt: local(2026, 12, 16, 1, 30).toISOString(),
+    wakeAt: local(2026, 12, 16, 9, 0).toISOString(),
+  };
+  const plain = nightMetrics(base);
+  assert.equal(plain.timeInBed, 480);
+  assert.equal(plain.latency, 30);
+  assert.equal(plain.rawSleepMin, 450);
+  assert.equal(plain.sleepMin, 450);
+  assert.equal(plain.wasoMin, 0);
+  assert.equal(plain.hasWaso, false);
+  assert.equal(plain.efficiency, 93.75);
+
+  for (const morning of [{}, { wasoMin: null }, { wasoMin: '' }]) {
+    const m = nightMetrics({ ...base, morning });
+    assert.equal(m.hasWaso, false, JSON.stringify(morning));
+    assert.equal(m.wasoMin, 0);
+    assert.equal(m.rawSleepMin, 450);
+    assert.equal(m.sleepMin, 450);
+    assert.equal(m.efficiency, 93.75);
+  }
+  assert.equal(nightMetrics({ ...base, morning: undefined }).hasWaso, false);
+  assert.equal(nightMetrics({ ...base, morning: null }).hasWaso, false);
+
+  // Ответ 0 — это уже ответ: hasWaso=true, метрики не меняются.
+  const zero = nightMetrics({ ...base, morning: { wasoMin: 0 } });
+  assert.equal(zero.hasWaso, true);
+  assert.equal(zero.wasoMin, 0);
+  assert.equal(zero.sleepMin, 450);
+  assert.equal(zero.efficiency, 93.75);
+
+  // WASO=30: TST = 450 − 30 = 420, эффективность = 420 / 480 = 87.5%.
+  const waso30 = nightMetrics({ ...base, morning: { wasoMin: 30 } });
+  assert.equal(waso30.hasWaso, true);
+  assert.equal(waso30.wasoMin, 30);
+  assert.equal(waso30.rawSleepMin, 450);
+  assert.equal(waso30.sleepMin, 420);
+  closeTo(waso30.efficiency, 87.5, 1e-12);
+  assert.equal(waso30.latency, 30);
+  assert.equal(waso30.timeInBed, 480);
+
+  // Числовая строка принимается; некорректные значения → wasoMin = 0, но hasWaso=true (ответ был).
+  const str = nightMetrics({ ...base, morning: { wasoMin: '45' } });
+  assert.equal(str.hasWaso, true);
+  assert.equal(str.wasoMin, 45);
+  assert.equal(str.sleepMin, 405);
+  closeTo(str.efficiency, (405 / 480) * 100, 1e-12);
+
+  for (const bad of [-10, 'abc', NaN, Infinity]) {
+    const m = nightMetrics({ ...base, morning: { wasoMin: bad } });
+    assert.equal(m.hasWaso, true, `wasoMin=${bad}`);
+    assert.equal(m.wasoMin, 0, `wasoMin=${bad}`);
+    assert.equal(m.sleepMin, 450, `wasoMin=${bad}`);
+  }
+
+  // WASO больше сырого сна → TST и эффективность не уходят ниже нуля.
+  const huge = nightMetrics({ ...base, morning: { wasoMin: 500 } });
+  assert.equal(huge.rawSleepMin, 450);
+  assert.equal(huge.wasoMin, 500);
+  assert.equal(huge.sleepMin, 0);
+  assert.equal(huge.efficiency, 0);
+  assert.equal(nightMetrics({ ...base, morning: { wasoMin: 450 } }).sleepMin, 0);
+});
+
+test('summarize: shortfallMin — сумма недоборов без вычета профицита', () => {
+  const nights = [
+    nightWithSleep(addDays(REF, -2), 420),
+    nightWithSleep(addDays(REF, -1), 500),
+    nightWithSleep(REF, 450),
+  ];
+  const s = summarize(nights, 7, 480, REF);
+  assert.equal(s.count, 3);
+  assert.equal(s.shortfallMin, 60 + 0 + 30);
+  assert.equal(s.debtMin, 60 - 20 + 30);
+
+  // WASO уменьшает TST: shortfall растёт, debtMin становится меньше.
+  const withWaso = [
+    nightWithSleep(addDays(REF, -1), 480, { morning: { wasoMin: 30 } }),
+    nightWithSleep(REF, 510),
+  ];
+  const sw = summarize(withWaso, 7, 480, REF);
+  assert.equal(sw.count, 2);
+  assert.equal(sw.shortfallMin, 30);
+  assert.equal(sw.debtMin, 30 - 30);
+  // avgEfficiency учитывает WASO через nightMetrics: 450/510 и 510/540.
+  closeTo(sw.avgEfficiency, ((450 / 510) * 100 + (510 / 540) * 100) / 2, 1e-9);
+
+  // Синтетика: недоборы только по ночам с TST < 480 (475 и 475 в 7-дневном окне; ещё 450 в 14-дневном).
+  const synthetic = makeSynthetic();
+  assert.equal(summarize(synthetic, 7, 480, REF).shortfallMin, 10);
+  assert.equal(summarize(synthetic, 14, 480, REF).shortfallMin, 40);
+  assert.equal(summarize(synthetic, 1, 480, REF).shortfallMin, 0);
+
+  // Пустое окно → null.
+  assert.equal(summarize([], 7, 480, REF).shortfallMin, null);
+  assert.equal(summarize(nights, 7, 480, '2030-01-01').shortfallMin, null);
+});
+
+// ============================================================
+// 15. computeStepPlan
+// ============================================================
+
+const stepDates = (n, start = '2026-12-01') => Array.from({ length: n }, (_, i) => addDays(start, i));
+// База с TST 360 и подъёмом 09:00: 02:30 / 03:00 / 09:00, латентность 30, SE 92.3%.
+const base360 = date => manualNight(date, 150, 180, 540);
+// Хорошая ночь с TST 390: 02:15 / 02:30 / 09:00, латентность 15, SE 96.3% → good.
+const good390 = date => manualNight(date, 135, 150, 540);
+// Плохая ночь: отбой 03:00, заданная латентность, подъём 09:00.
+const badLate = (date, latency = 40) => manualNight(date, 180, 180 + latency, 540);
+// Ночь с TST 480: 00:45 / 01:00 / 09:00, латентность 15, SE 97.0% → good.
+const good480 = date => manualNight(date, 45, 60, 540);
+
+test('константы ступенчатого плана', () => {
+  assert.equal(BASELINE_NIGHTS, 5);
+  assert.equal(STEP_MIN, 15);
+  assert.equal(GOOD_STREAK, 3);
+  assert.equal(BAD_STREAK, 2);
+  assert.equal(LATENCY_GOOD, 30);
+  assert.equal(SE_GOOD_WASO, 85);
+  assert.equal(SE_GOOD_NO_WASO, 90);
+  assert.equal(MIN_WINDOW, 360);
+  assert.equal(MAX_WINDOW, 495);
+});
+
+test('computeStepPlan: stepwise:false → off-план с финальными параметрами', () => {
+  const p = computeStepPlan([], { ...SETTINGS, stepwise: false }, REF);
+  assert.equal(p.enabled, false);
+  assert.equal(p.phase, 'off');
+  assert.equal(p.anchorClock, 540);
+  assert.equal(p.windowMin, 495);
+  assert.equal(p.bedClock, 45);
+  assert.equal(p.finalAnchorClock, 540);
+  assert.equal(p.finalBedClock, 45);
+  assert.equal(p.finalWindowMin, 495);
+  assert.equal(p.baselineNeed, 5);
+  assert.equal(p.baselineCount, 0);
+  assert.equal(p.stepIndex, 0);
+  assert.equal(p.totalSteps, 0);
+  assert.equal(p.nightsGoodStreak, 0);
+  assert.equal(p.nightsBadStreak, 0);
+  assert.equal(p.nightsToNext, 3);
+  assert.equal(p.nightsToBack, 2);
+  assert.equal(p.inStepNights, 0);
+  assert.equal(p.atInitial, true);
+  assert.equal(p.lastNightGood, null);
+  assert.equal(p.initialAnchor, 540);
+  assert.equal(p.initialWindow, 495);
+});
+
+test('computeStepPlan: сбор базы — 0, 3, 4 ночи; 5 ночей запускают симуляцию', () => {
+  const p0 = computeStepPlan([], SETTINGS, REF);
+  assert.equal(p0.enabled, true);
+  assert.equal(p0.phase, 'baseline');
+  assert.equal(p0.baselineNeed, 5);
+  assert.equal(p0.baselineCount, 0);
+  assert.equal(p0.anchorClock, 540);
+  assert.equal(p0.windowMin, 495);
+  assert.equal(p0.bedClock, 45);
+  assert.equal(p0.finalAnchorClock, 540);
+  assert.equal(p0.finalWindowMin, 495);
+  assert.equal(p0.finalBedClock, 45);
+  assert.equal(p0.totalSteps, 0);
+  assert.equal(p0.stepIndex, 0);
+  assert.equal(p0.nightsGoodStreak, 0);
+  assert.equal(p0.nightsBadStreak, 0);
+  assert.equal(p0.nightsToNext, 3);
+  assert.equal(p0.nightsToBack, 2);
+  assert.equal(p0.inStepNights, 0);
+  assert.equal(p0.atInitial, true);
+  assert.equal(p0.lastNightGood, null);
+  assert.equal(p0.initialAnchor, 540);
+  assert.equal(p0.initialWindow, 495);
+
+  const d = stepDates(5);
+  const p3 = computeStepPlan(d.slice(0, 3).map(base360), SETTINGS, REF);
+  assert.equal(p3.phase, 'baseline');
+  assert.equal(p3.enabled, true);
+  assert.equal(p3.baselineCount, 3);
+  assert.equal(p3.initialAnchor, 540);
+  assert.equal(p3.initialWindow, 390);
+  assert.equal(p3.anchorClock, 540);
+  assert.equal(p3.windowMin, 390);
+  assert.equal(p3.bedClock, 150); // 02:30
+  assert.equal(p3.totalSteps, 7);
+  assert.equal(p3.stepIndex, 0);
+  assert.equal(p3.atInitial, true);
+  assert.equal(p3.lastNightGood, null);
+  assert.equal(p3.nightsToNext, 3);
+  assert.equal(p3.nightsToBack, 2);
+  assert.equal(p3.inStepNights, 0);
+
+  const p4 = computeStepPlan(d.slice(0, 4).map(base360), SETTINGS, REF);
+  assert.equal(p4.phase, 'baseline');
+  assert.equal(p4.baselineCount, 4);
+  assert.equal(p4.bedClock, 150);
+  assert.equal(p4.totalSteps, 7);
+
+  const p5 = computeStepPlan(d.map(base360), SETTINGS, REF);
+  assert.equal(p5.phase, 'stepping');
+  assert.equal(p5.baselineCount, 5);
+  assert.equal(p5.stepIndex, 0);
+  assert.equal(p5.totalSteps, 7);
+  assert.equal(p5.bedClock, 150);
+  assert.equal(p5.inStepNights, 0);
+  assert.equal(p5.lastNightGood, null);
+  assert.equal(p5.atInitial, true);
+});
+
+test('computeStepPlan: 09:00 + TST 360 → отбой 02:30, 7 шагов; 3 хорошие ночи подряд → шаг вперёд', () => {
+  const d = stepDates(8);
+  const base = d.slice(0, 5).map(base360);
+
+  // 2 хорошие ночи — шага ещё нет.
+  const p2 = computeStepPlan([...base, ...d.slice(5, 7).map(good390)], SETTINGS, REF);
+  assert.equal(p2.phase, 'stepping');
+  assert.equal(p2.windowMin, 390);
+  assert.equal(p2.bedClock, 150);
+  assert.equal(p2.stepIndex, 0);
+  assert.equal(p2.nightsGoodStreak, 2);
+  assert.equal(p2.nightsToNext, 1);
+  assert.equal(p2.nightsToBack, 2);
+  assert.equal(p2.inStepNights, 2);
+  assert.equal(p2.lastNightGood, true);
+  assert.equal(p2.atInitial, true);
+
+  // Третья хорошая — шаг: окно 390 → 405, отбой 02:30 → 02:15.
+  const p3 = computeStepPlan([...base, ...d.slice(5, 8).map(good390)], SETTINGS, REF);
+  assert.equal(p3.anchorClock, 540);
+  assert.equal(p3.windowMin, 405);
+  assert.equal(p3.bedClock, 135); // 02:15
+  assert.equal(p3.stepIndex, 1);
+  assert.equal(p3.totalSteps, 7);
+  assert.equal(p3.phase, 'stepping');
+  assert.equal(p3.atInitial, false);
+  assert.equal(p3.nightsGoodStreak, 0);
+  assert.equal(p3.nightsBadStreak, 0);
+  assert.equal(p3.nightsToNext, 3);
+  assert.equal(p3.nightsToBack, 2);
+  assert.equal(p3.inStepNights, 0);
+  assert.equal(p3.lastNightGood, true);
+  assert.equal(p3.initialAnchor, 540);
+  assert.equal(p3.initialWindow, 390);
+});
+
+test('computeStepPlan: 2 плохие ночи (латентность > 30) → шаг назад; с начальной ступени назад не шагает', () => {
+  const d = stepDates(10);
+  const base = d.slice(0, 5).map(base360);
+
+  // 5 база + 3 хорошие (шаг вперёд до 02:15) + 1 плохая → назад ещё не пора.
+  const oneBad = [...base, ...d.slice(5, 8).map(good390), badLate(d[8], 40)];
+  const p1 = computeStepPlan(oneBad, SETTINGS, REF);
+  assert.equal(p1.stepIndex, 1);
+  assert.equal(p1.windowMin, 405);
+  assert.equal(p1.bedClock, 135);
+  assert.equal(p1.nightsBadStreak, 1);
+  assert.equal(p1.nightsToBack, 1);
+  assert.equal(p1.inStepNights, 1);
+  assert.equal(p1.lastNightGood, false);
+
+  // Вторая плохая подряд → шаг назад: окно 405 → 390, отбой снова 02:30.
+  const twoBad = [...oneBad, badLate(d[9], 45)];
+  const p2 = computeStepPlan(twoBad, SETTINGS, REF);
+  assert.equal(p2.stepIndex, 0);
+  assert.equal(p2.windowMin, 390);
+  assert.equal(p2.bedClock, 150);
+  assert.equal(p2.phase, 'stepping');
+  assert.equal(p2.atInitial, true);
+  assert.equal(p2.nightsGoodStreak, 0);
+  assert.equal(p2.nightsBadStreak, 0);
+  assert.equal(p2.nightsToNext, 3);
+  assert.equal(p2.nightsToBack, 2);
+  assert.equal(p2.inStepNights, 0);
+  assert.equal(p2.lastNightGood, false);
+
+  // С самого начала (stepsTaken = 0) две плохие ночи шага назад не делают.
+  const startBad = [...base, badLate(d[5], 40), badLate(d[6], 40)];
+  const ps = computeStepPlan(startBad, SETTINGS, REF);
+  assert.equal(ps.stepIndex, 0);
+  assert.equal(ps.windowMin, 390);
+  assert.equal(ps.bedClock, 150);
+  assert.equal(ps.phase, 'stepping');
+  assert.equal(ps.atInitial, true);
+  assert.equal(ps.nightsBadStreak, 2);
+  assert.equal(ps.nightsToBack, 0);
+  assert.equal(ps.nightsToNext, 3);
+  assert.equal(ps.inStepNights, 2);
+  assert.equal(ps.lastNightGood, false);
+});
+
+test('computeStepPlan: сдвиг якоря подъёма — medianWake 10:30 и TST 360 → anchor 10:00, 11 шагов', () => {
+  // TST 360, подъём 10:30: 04:00 / 04:30 / 10:30, латентность 30, SE 92.3%.
+  const base1030 = date => manualNight(date, 240, 270, 630);
+  const d = stepDates(10);
+  const base = d.slice(0, 5).map(base1030);
+
+  const p5 = computeStepPlan(base, SETTINGS, REF);
+  assert.equal(p5.phase, 'stepping');
+  assert.equal(p5.initialAnchor, 600); // 10:00
+  assert.equal(p5.initialWindow, 390);
+  assert.equal(p5.anchorClock, 600);
+  assert.equal(p5.windowMin, 390);
+  assert.equal(p5.bedClock, 210); // 03:30
+  assert.equal(p5.totalSteps, 11); // 4 шага якоря + 7 шагов окна
+  assert.equal(p5.stepIndex, 0);
+  assert.equal(p5.atInitial, true);
+
+  // 3 хорошие ночи → сначала сдвигается якорь: 10:00 → 09:45, окно пока 390, отбой 03:15.
+  const pGood = computeStepPlan([...base, ...d.slice(5, 8).map(good390)], SETTINGS, REF);
+  assert.equal(pGood.anchorClock, 585);
+  assert.equal(pGood.windowMin, 390);
+  assert.equal(pGood.bedClock, 195); // 03:15
+  assert.equal(pGood.stepIndex, 1);
+  assert.equal(pGood.phase, 'stepping');
+  assert.equal(pGood.atInitial, false);
+
+  // Затем 2 плохие ночи → шаг назад по якорю: 09:45 → 10:00, отбой 03:30.
+  const pBack = computeStepPlan(
+    [...base, ...d.slice(5, 8).map(good390), badLate(d[8]), badLate(d[9])],
+    SETTINGS,
+    REF,
+  );
+  assert.equal(pBack.anchorClock, 600);
+  assert.equal(pBack.windowMin, 390);
+  assert.equal(pBack.bedClock, 210);
+  assert.equal(pBack.stepIndex, 0);
+  assert.equal(pBack.atInitial, true);
+
+  // Только 3 ночи базы: ещё phase baseline, но стартовая ступень уже 10:00 / 03:30.
+  const p3 = computeStepPlan(d.slice(0, 3).map(base1030), SETTINGS, REF);
+  assert.equal(p3.phase, 'baseline');
+  assert.equal(p3.baselineCount, 3);
+  assert.equal(p3.initialAnchor, 600);
+  assert.equal(p3.anchorClock, 600);
+  assert.equal(p3.windowMin, 390);
+  assert.equal(p3.bedClock, 210);
+  assert.equal(p3.totalSteps, 11);
+});
+
+test('computeStepPlan: порог эффективности — без WASO ≥ 90, с ответом о WASO (даже 0) ≥ 85', () => {
+  const d = stepDates(7);
+  const base = d.slice(0, 5).map(base360);
+  const testDate = d[5];
+
+  // TIB=170, latency=20, rawSleep=150 → SE = 150/170 ≈ 88.235%, латентность 20.
+  const eff88NoWaso = syntheticNight(testDate, 0, 20, 150);
+  const pNo = computeStepPlan([...base, eff88NoWaso], SETTINGS, REF);
+  assert.equal(pNo.lastNightGood, false);
+  assert.equal(pNo.nightsGoodStreak, 0);
+  assert.equal(pNo.nightsBadStreak, 0);
+  assert.equal(pNo.inStepNights, 1);
+  assert.equal(pNo.nightsToNext, 3);
+  assert.equal(pNo.nightsToBack, 2);
+
+  // Та же ночь, но пользователь ответил «WASO = 0» → hasWaso=true → порог 85 → good.
+  const eff88Waso0 = syntheticNight(testDate, 0, 20, 150, { morning: { wasoMin: 0 } });
+  const pYes = computeStepPlan([...base, eff88Waso0], SETTINGS, REF);
+  assert.equal(pYes.lastNightGood, true);
+  assert.equal(pYes.nightsGoodStreak, 1);
+  assert.equal(pYes.nightsBadStreak, 0);
+  assert.equal(pYes.inStepNights, 1);
+  assert.equal(pYes.nightsToNext, 2);
+
+  // Ответ был, но WASO=30 → SE=(150−30)/170≈70.6% < 85 → не good (и не bad: латентность 20).
+  const lowWaso = syntheticNight(testDate, 0, 20, 150, { morning: { wasoMin: 30 } });
+  const pLow = computeStepPlan([...base, lowWaso], SETTINGS, REF);
+  assert.equal(pLow.lastNightGood, false);
+  assert.equal(pLow.nightsGoodStreak, 0);
+  assert.equal(pLow.nightsBadStreak, 0);
+
+  // Ровно пороги: без WASO SE=90% (latency 20, rawSleep 180, TIB 200) → good.
+  const se90 = syntheticNight(testDate, 0, 20, 180);
+  assert.equal(nightMetrics(se90).efficiency, 90);
+  assert.equal(computeStepPlan([...base, se90], SETTINGS, REF).lastNightGood, true);
+
+  // С WASO: SE=85% (латентность 30, rawSleep 170, TIB 200, waso=0) → good (порог 85 включительно).
+  const se85 = syntheticNight(testDate, 0, 30, 170, { morning: { wasoMin: 0 } });
+  closeTo(nightMetrics(se85).efficiency, 85, 1e-12);
+  assert.equal(computeStepPlan([...base, se85], SETTINGS, REF).lastNightGood, true);
+
+  // Латентность 31 → bad, даже при достаточной эффективности.
+  const slow = syntheticNight(testDate, 0, 31, 169, { morning: { wasoMin: 0 } });
+  const pSlow = computeStepPlan([...base, slow], SETTINGS, REF);
+  assert.equal(pSlow.lastNightGood, false);
+  assert.equal(pSlow.nightsBadStreak, 1);
+  assert.equal(pSlow.nightsGoodStreak, 0);
+});
+
+test('computeStepPlan: totalSteps=0 → phase final; 5 baseline + 3 хорошие при TST 480+ остаются на окне 495', () => {
+  const d = stepDates(8);
+  const base = d.slice(0, 5).map(good480);
+
+  const p5 = computeStepPlan(base, SETTINGS, REF);
+  assert.equal(p5.totalSteps, 0);
+  assert.equal(p5.phase, 'final');
+  assert.equal(p5.initialAnchor, 540);
+  assert.equal(p5.initialWindow, 495);
+  assert.equal(p5.anchorClock, 540);
+  assert.equal(p5.windowMin, 495);
+  assert.equal(p5.bedClock, 45);
+  assert.equal(p5.stepIndex, 0);
+  assert.equal(p5.atInitial, true);
+  assert.equal(p5.lastNightGood, null);
+  assert.equal(p5.inStepNights, 0);
+  assert.equal(p5.nightsToNext, 3);
+
+  const p8 = computeStepPlan(d.map(good480), SETTINGS, REF);
+  assert.equal(p8.totalSteps, 0);
+  assert.equal(p8.phase, 'final');
+  assert.equal(p8.stepIndex, 0);
+  assert.equal(p8.anchorClock, 540);
+  assert.equal(p8.windowMin, 495, 'шаг вперёд не делается — двигаться некуда');
+  assert.equal(p8.bedClock, 45);
+  assert.equal(p8.lastNightGood, true);
+  assert.equal(p8.inStepNights, 3);
+  assert.equal(p8.atInitial, true);
+
+  // TST 520 (больше ориентира) → initialWindow тоже ограничен 495 → totalSteps=0 → final.
+  const longNight = date => manualNight(date, 15, 20, 540); // 00:15 / 00:20 / 09:00, TST 520
+  const pLong = computeStepPlan(d.slice(0, 5).map(longNight), SETTINGS, REF);
+  assert.equal(pLong.initialWindow, 495);
+  assert.equal(pLong.totalSteps, 0);
+  assert.equal(pLong.phase, 'final');
+  assert.equal(pLong.bedClock, 45);
+});
+
+test('computeStepPlan: не мутирует входной массив и корректно сортирует ночи по date', () => {
+  const d = stepDates(8);
+  const ordered = [...d.slice(0, 5).map(base360), ...d.slice(5, 8).map(good390)];
+  const shuffled = [ordered[7], ordered[2], ordered[5], ordered[0], ordered[3], ordered[6], ordered[1], ordered[4]];
+  const beforeDates = shuffled.map(n => n.date);
+  const beforeRefs = shuffled.slice();
+
+  const plan = computeStepPlan(shuffled, SETTINGS, REF);
+  assert.deepEqual(shuffled.map(n => n.date), beforeDates);
+  assert.deepEqual(shuffled, beforeRefs);
+  for (let i = 0; i < shuffled.length; i++) assert.equal(shuffled[i], beforeRefs[i]);
+
+  assert.equal(plan.baselineCount, 5);
+  assert.equal(plan.stepIndex, 1);
+  assert.equal(plan.bedClock, 135);
+  assert.equal(plan.totalSteps, 7);
+});
+
+// ============================================================
+// 16. Фокус на 7 ночей (n-of-1)
+// ============================================================
+
+function focusNight(date, followed) {
+  const n = syntheticNight(date, 45, 15, 480);
+  if (followed !== undefined) n.focus = { key: 'screen_off', followed };
+  return n;
+}
+
+test('FOCUS_PRESETS: 5 пресетов с ключами, заголовками, short и desc', () => {
+  assert.equal(FOCUS_PRESETS.length, 5);
+  assert.deepEqual(FOCUS_PRESETS.map(p => p.key), [
+    'screen_off', 'wake_anchor', 'caffeine_cut', 'wind_down', 'nap_limit',
+  ]);
+  assert.deepEqual(FOCUS_PRESETS.map(p => p.title), [
+    'Телефон на зарядку в другой комнате',
+    'Подъём в 09:00 без исключений',
+    'Без кофеина после 16:00',
+    '10 минут без экрана перед сном',
+    'Дневной сон не дольше 20 минут',
+  ]);
+  assert.deepEqual(FOCUS_PRESETS.map(p => p.short), [
+    'Телефон в другой комнате',
+    'Подъём в 09:00',
+    'Без кофеина после 16:00',
+    '10 минут без экрана',
+    'Дневной сон до 20 минут',
+  ]);
+  assert.deepEqual(FOCUS_PRESETS.map(p => p.desc), [
+    'За 60 минут до отбоя телефон — на зарядку подальше от кровати.',
+    'Вставать в 09:00 все 7 дней, даже после поздней ночи.',
+    'Кофе, крепкий чай и энергетики — только до 16:00.',
+    'Перед сном — книга, дыхание или просто тишина без телефона.',
+    'И не позже 15:00. Лучше обойтись без него.',
+  ]);
+  for (const p of FOCUS_PRESETS) {
+    for (const field of ['key', 'title', 'short', 'desc']) {
+      assert.ok(typeof p[field] === 'string' && p[field].length > 0, `${p.key}.${field}`);
+    }
+  }
+
+  assert.equal(focusPreset('screen_off'), FOCUS_PRESETS[0]);
+  assert.equal(focusPreset('wake_anchor'), FOCUS_PRESETS[1]);
+  assert.equal(focusPreset('caffeine_cut'), FOCUS_PRESETS[2]);
+  assert.equal(focusPreset('wind_down'), FOCUS_PRESETS[3]);
+  assert.equal(focusPreset('nap_limit'), FOCUS_PRESETS[4]);
+  assert.equal(focusPreset('unknown'), null);
+  assert.equal(focusPreset(undefined), null);
+});
+
+test('daysBetween: разница дат в днях, знак, границы месяца/года/високосного февраля', () => {
+  assert.equal(daysBetween('2026-12-10', '2026-12-16'), 6);
+  assert.equal(daysBetween('2026-12-16', '2026-12-10'), -6);
+  assert.equal(daysBetween('2026-12-16', '2026-12-16'), 0);
+  assert.equal(daysBetween('2026-12-31', '2027-01-01'), 1);
+  assert.equal(daysBetween('2027-01-01', '2026-12-31'), -1);
+  assert.equal(daysBetween('2026-02-28', '2026-03-01'), 1);
+  assert.equal(daysBetween('2028-02-28', '2028-03-01'), 2); // високосный год
+  assert.equal(daysBetween('2028-02-29', '2028-03-01'), 1);
+  assert.equal(daysBetween('2026-12-16', addDays('2026-12-16', 40)), 40);
+  assert.equal(daysBetween(addDays('2026-12-16', 40), '2026-12-16'), -40);
+});
+
+test('computeFocusResult: null → null; пресет, elapsedNights, done, счётчики followed/notFollowed', () => {
+  assert.equal(computeFocusResult(null, [], REF), null);
+  assert.equal(computeFocusResult(undefined, [], REF), null);
+
+  const focus = { key: 'screen_off', startDate: '2026-12-08', endDate: '2026-12-14' };
+  const nights = [
+    focusNight('2026-11-30', true),  // вне базового окна (start − 8 дней)
+    focusNight('2026-12-01'),        // база: start−7 .. start−1
+    focusNight('2026-12-05'),        // база
+    focusNight('2026-12-07'),        // база (последний день базы)
+    focusNight('2026-12-08', true),  // эксперимент
+    focusNight('2026-12-09', false),
+    focusNight('2026-12-10'),        // без отметки followed — не считается
+    focusNight('2026-12-11', true),
+    focusNight('2026-12-12'),        // focus без followed — не считается
+    focusNight('2026-12-15'),        // вне эксперимента (после endDate)
+  ];
+  nights.find(n => n.date === '2026-12-12').focus = { key: 'screen_off' };
+
+  const beforeStart = computeFocusResult(focus, nights, '2026-12-07');
+  assert.equal(beforeStart.key, 'screen_off');
+  assert.deepEqual(beforeStart.preset, FOCUS_PRESETS[0]);
+  assert.equal(beforeStart.startDate, '2026-12-08');
+  assert.equal(beforeStart.endDate, '2026-12-14');
+  assert.equal(beforeStart.elapsedNights, 0); // вечер накануне старта
+  assert.equal(beforeStart.done, false);
+
+  const startDay = computeFocusResult(focus, nights, '2026-12-08');
+  assert.equal(startDay.elapsedNights, 1); // утро после первой ночи
+  assert.equal(startDay.done, false);
+
+  const mid = computeFocusResult(focus, nights, '2026-12-11');
+  assert.equal(mid.elapsedNights, 4);
+  assert.equal(mid.done, false);
+  assert.equal(mid.experimentNightsCount, 5); // 08, 09, 10, 11, 12
+  assert.equal(mid.baselineNightsCount, 3);   // 01, 05, 07 (30 ноября вне окна)
+  assert.equal(mid.followedCount, 2);         // 08, 11
+  assert.equal(mid.notFollowedCount, 1);      // 09
+  assert.equal(mid.answeredCount, 3);
+  assert.equal(mid.enough, false);
+  assert.ok(mid.baseline && mid.experiment && mid.deltas);
+
+  // refDateStr === endDate, но ночи с датой endDate ещё нет → done=false.
+  const endNoNight = computeFocusResult(focus, nights, '2026-12-14');
+  assert.equal(endNoNight.elapsedNights, 7);
+  assert.equal(endNoNight.done, false);
+
+  // refDateStr > endDate → done=true, elapsedNights ограничен 7.
+  const afterEnd = computeFocusResult(focus, nights, '2026-12-15');
+  assert.equal(afterEnd.elapsedNights, 7);
+  assert.equal(afterEnd.done, true);
+  assert.equal(computeFocusResult(focus, nights, '2027-01-20').elapsedNights, 7);
+
+  // Ночь с датой === endDate есть → done=true, даже если refDateStr раньше конца.
+  const earlyDoneNights = [...nights, focusNight('2026-12-14')];
+  const earlyDone = computeFocusResult(focus, earlyDoneNights, '2026-12-10');
+  assert.equal(earlyDone.done, true);
+  assert.equal(earlyDone.elapsedNights, 3);
+  assert.equal(earlyDone.experimentNightsCount, 6); // добавилась ночь 14 декабря
+
+  // До старта с далёкой датой elapsedNights не уходит в минус.
+  assert.equal(computeFocusResult(focus, nights, '2026-12-01').elapsedNights, 0);
+});
+
+test('computeFocusResult: enough = followed ≥ 5 && expCount ≥ 4 && baseline ≥ 3', () => {
+  const focus = { key: 'wake_anchor', startDate: '2026-12-08', endDate: '2026-12-14' };
+  const base3 = ['2026-12-05', '2026-12-06', '2026-12-07'].map(date => syntheticNight(date, 45, 15, 480));
+  const exp = Array.from({ length: 5 }, (_, i) => {
+    const n = syntheticNight(addDays('2026-12-08', i), 45, 15, 480);
+    n.focus = { key: 'wake_anchor', followed: i < 5 };
+    return n;
+  });
+
+  const ok = computeFocusResult(focus, [...base3, ...exp], '2026-12-12');
+  assert.equal(ok.baselineNightsCount, 3);
+  assert.equal(ok.experimentNightsCount, 5);
+  assert.equal(ok.followedCount, 5);
+  assert.equal(ok.notFollowedCount, 0);
+  assert.equal(ok.answeredCount, 5);
+  assert.equal(ok.enough, true);
+  assert.deepEqual(ok.preset, FOCUS_PRESETS[1]);
+
+  // followedCount = 4 → not enough.
+  const exp4 = exp.map((n, i) => ({ ...n, focus: { key: 'wake_anchor', followed: i < 4 } }));
+  const notFollowed = computeFocusResult(focus, [...base3, ...exp4], '2026-12-12');
+  assert.equal(notFollowed.followedCount, 4);
+  assert.equal(notFollowed.notFollowedCount, 1);
+  assert.equal(notFollowed.answeredCount, 5);
+  assert.equal(notFollowed.enough, false);
+
+  // baseline 2 ночи → not enough даже при 5 followed и 5 experiment.
+  const lowBase = computeFocusResult(focus, [...base3.slice(1), ...exp], '2026-12-12');
+  assert.equal(lowBase.baselineNightsCount, 2);
+  assert.equal(lowBase.followedCount, 5);
+  assert.equal(lowBase.enough, false);
+
+  // 3 followed + 2 без отметки, expCount = 5 → followedCount < 5 → not enough.
+  const expMixed = exp.map((n, i) => ({ ...n, focus: { key: 'wake_anchor', followed: i < 3 ? true : undefined } }));
+  const mixed = computeFocusResult(focus, [...base3, ...expMixed], '2026-12-12');
+  assert.equal(mixed.followedCount, 3);
+  assert.equal(mixed.notFollowedCount, 0);
+  assert.equal(mixed.answeredCount, 3);
+  assert.equal(mixed.experimentNightsCount, 5);
+  assert.equal(mixed.enough, false);
+
+  // 4 ночи эксперимента с отметкой followed (и 1 вне окна) → expCount 4, followed 4 < 5 → false.
+  const four = exp.slice(0, 4).map(n => ({ ...n, focus: { key: 'wake_anchor', followed: true } }));
+  const onlyFour = computeFocusResult(focus, [...base3, ...four], '2026-12-12');
+  assert.equal(onlyFour.experimentNightsCount, 4);
+  assert.equal(onlyFour.followedCount, 4);
+  assert.equal(onlyFour.enough, false);
+
+  // Нет базовых ночей → baseline=null, deltas=null.
+  const noBase = computeFocusResult(focus, exp, '2026-12-12');
+  assert.equal(noBase.baselineNightsCount, 0);
+  assert.equal(noBase.baseline, null);
+  assert.ok(noBase.experiment);
+  assert.equal(noBase.deltas, null);
+  assert.equal(noBase.enough, false);
+
+  // Нет экспериментальных ночей → experiment=null, deltas=null.
+  const noExp = computeFocusResult(focus, base3, '2026-12-12');
+  assert.equal(noExp.experimentNightsCount, 0);
+  assert.equal(noExp.experiment, null);
+  assert.ok(noExp.baseline);
+  assert.equal(noExp.deltas, null);
+  assert.equal(noExp.followedCount, 0);
+  assert.equal(noExp.notFollowedCount, 0);
+  assert.equal(noExp.answeredCount, 0);
+  assert.equal(noExp.enough, false);
+});
+
+test('computeFocusResult: неизвестный ключ → пресет-заглушка', () => {
+  const focus = { key: 'custom_focus', startDate: '2026-12-08', endDate: '2026-12-14' };
+  const res = computeFocusResult(focus, [], '2026-12-01');
+  assert.equal(res.key, 'custom_focus');
+  assert.deepEqual(res.preset, { title: 'custom_focus', short: 'custom_focus', desc: '' });
+  assert.equal(res.elapsedNights, 0);
+  assert.equal(res.done, false);
+  assert.equal(res.baseline, null);
+  assert.equal(res.experiment, null);
+  assert.equal(res.deltas, null);
+});
+
+test('computeFocusResult: ночи с фокусом другого ключа не считаются соблюдением', () => {
+  const focus = { key: 'screen_off', startDate: '2026-12-08', endDate: '2026-12-14' };
+  const nights = [
+    syntheticNight('2026-12-08', 15, 15, 510, { morning: { quality: 4 }, focus: { key: 'wake_anchor', followed: true } }),
+    syntheticNight('2026-12-09', 20, 15, 500, { morning: { quality: 4 }, focus: { key: 'screen_off', followed: true } }),
+  ];
+  const res = computeFocusResult(focus, nights, '2026-12-09');
+  assert.equal(res.followedCount, 1);
+  assert.equal(res.answeredCount, 1);
+});
+
+test('computeFocusResult: медианы baseline/experiment и дельты на синтетике', () => {
+  const focus = { key: 'screen_off', startDate: '2026-12-08', endDate: '2026-12-14' };
+  const base = [
+    syntheticNight('2026-12-01', 45, 20, 470, { morning: { quality: 3 } }),
+    syntheticNight('2026-12-02', 75, 40, 420, { morning: { quality: 2, wasoMin: 20 }, events: [{ type: 'phone' }] }),
+    syntheticNight('2026-12-03', 30, 10, 500, { morning: { quality: 4 }, events: [{ type: 'phone' }, { type: 'phone' }] }),
+    syntheticNight('2026-12-04', 60, 30, 450, { morning: { quality: 3 } }),
+  ];
+  const exp = [
+    syntheticNight('2026-12-08', 15, 15, 510, { morning: { quality: 5, wasoMin: 10 }, focus: { key: 'screen_off', followed: true } }),
+    syntheticNight('2026-12-09', 30, 10, 500, { morning: { quality: 4 }, events: [{ type: 'phone' }], focus: { key: 'screen_off', followed: true } }),
+    syntheticNight('2026-12-10', 45, 30, 465, { morning: {}, focus: { key: 'screen_off', followed: false } }),
+    syntheticNight('2026-12-11', 0, 25, 515, { morning: { quality: 3, wasoMin: 0 }, focus: { key: 'screen_off', followed: true } }),
+  ];
+
+  const res = computeFocusResult(focus, [...base, ...exp], '2026-12-11');
+  const b = res.baseline;
+  const e = res.experiment;
+  assert.ok(b && e && res.deltas);
+  assert.equal(b.count, 4);
+  assert.equal(e.count, 4);
+
+  // Baseline: latency [20,40,10,30] → 25; TST [470,400,500,450] → 460.
+  assert.equal(b.medianLatency, 25);
+  assert.equal(b.medianSleepMin, 460);
+  const baseEff = ((93.75 + (470 / 490) * 100) / 2);
+  closeTo(b.medianEfficiency, baseEff, 1e-9);
+  assert.equal(b.medianQuality, 3);
+  assert.equal(b.medianBedClock, 52.5);
+  assert.equal(b.phoneNights, 2);
+
+  // Experiment: latency [15,10,30,25] → 20; TST [500,500,465,515] → 500.
+  assert.equal(e.medianLatency, 20);
+  assert.equal(e.medianSleepMin, 500);
+  const expEff = ((500 / 525 * 100) + (515 / 540 * 100)) / 2;
+  closeTo(e.medianEfficiency, expEff, 1e-9);
+  assert.equal(e.medianQuality, 4);
+  assert.equal(e.medianBedClock, 22.5);
+  assert.equal(e.phoneNights, 1);
+
+  const d = res.deltas;
+  assert.equal(d.latency, -5);
+  assert.equal(d.sleepMin, 40);
+  closeTo(d.efficiency, expEff - baseEff, 1e-9);
+  assert.equal(d.quality, 1);
+  assert.equal(d.phoneNights, -1);
+  assert.equal(d.bedClock, -30);
+  assert.equal(res.followedCount, 3);
+  assert.equal(res.notFollowedCount, 1);
+  assert.equal(res.answeredCount, 4);
+});
+
+test('computeFocusResult: medianQuality=null без оценок; deltas.quality=null если одна сторона без оценок', () => {
+  const focus = { key: 'screen_off', startDate: '2026-12-08', endDate: '2026-12-14' };
+  const base = [
+    syntheticNight('2026-12-06', 1430, 15, 480), // 23:50, без качества
+    syntheticNight('2026-12-07', 10, 15, 480),   // 00:10
+  ];
+  const exp = [
+    syntheticNight('2026-12-08', 30, 15, 480, { morning: { quality: 4 } }),
+    syntheticNight('2026-12-09', 45, 15, 480, { morning: { quality: 5 } }),
+  ];
+
+  const res = computeFocusResult(focus, [...base, ...exp], '2026-12-09');
+  assert.equal(res.baseline.count, 2);
+  assert.equal(res.baseline.medianQuality, null);
+  assert.equal(res.experiment.medianQuality, 4.5);
+  assert.equal(res.deltas.quality, null);
+  // medianBedClock — обычная медиана clockOf(bedAt): (23:50 = 1430, 00:10 = 10) → 720.
+  assert.equal(res.baseline.medianBedClock, 720);
+  assert.equal(res.experiment.medianBedClock, 37.5);
+  // Дельты по остальным полям считаются.
+  assert.equal(res.deltas.latency, 15 - 15);
+  assert.equal(res.deltas.sleepMin, 480 - 480);
+  assert.equal(res.deltas.bedClock, signedClockDiff(37.5, 720));
+  // followed-отметок нет.
+  assert.equal(res.followedCount, 0);
+  assert.equal(res.notFollowedCount, 0);
+  assert.equal(res.answeredCount, 0);
+  assert.equal(res.enough, false);
 });
 
 // ============================================================

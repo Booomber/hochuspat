@@ -2,6 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>ХочуСпать</title>
 <meta name="description" content="Дневник сна, статистика и напоминания о режиме. Без аккаунтов и рекламы.">
@@ -13,10 +14,12 @@
 <meta name="apple-mobile-web-app-title" content="ХочуСпать">
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="apple-touch-icon" href="./icons/icon-180.png">
+<link rel="apple-touch-startup-image" href="./icons/splash-1290x2796.png" media="(device-width: 430px) and (device-height: 932px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)">
 <link rel="icon" type="image/png" href="./icons/icon-192.png">
 <link rel="stylesheet" href="./css/styles.css">
 </head>
 <body>
+<div id="update-root"></div>
 <div id="reminder-root"></div>
 <div class="app">
   <main id="view" class="view"></main>

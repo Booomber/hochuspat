@@ -522,7 +522,7 @@ body.sheet-open {
 }
 
 .last-label {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--dim);
   margin-top: 2px;
 }
@@ -591,14 +591,14 @@ body.sheet-open {
 }
 
 .icon-btn {
-  width: 36px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
   flex-shrink: 0;
   border-radius: 50%;
   border: 0;
   background: var(--card-2);
   color: var(--muted);
-  font-size: 15px;
+  font-size: 17px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -664,7 +664,7 @@ body.sheet-open {
 }
 
 .scale-btn {
-  height: 46px;
+  height: 48px;
   border-radius: 14px;
   border: 1px solid var(--line);
   background: var(--card-2);
@@ -702,8 +702,8 @@ body.sheet-open {
 }
 
 .chip {
-  padding: 10px 14px;
-  min-height: 42px;
+  padding: 10px 15px;
+  min-height: 44px;
   border-radius: 999px;
   border: 1px solid var(--line);
   background: var(--card-2);
@@ -815,7 +815,7 @@ input[type="date"].input {
 }
 
 .setting-desc {
-  font-size: 13px;
+  font-size: 13.5px;
   color: var(--muted);
   line-height: 1.5;
   margin: 2px 0 0;
@@ -1051,7 +1051,7 @@ input[type="date"].input {
 }
 
 .stat-sub {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--dim);
   margin-top: 5px;
   line-height: 1.35;
@@ -1075,7 +1075,7 @@ input[type="date"].input {
 
 .chart-label {
   fill: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
   font-family: var(--font);
 }
 
@@ -1260,7 +1260,7 @@ input[type="date"].input {
 
 .tip-body p {
   margin: 0;
-  font-size: 13.8px;
+  font-size: 14px;
   line-height: 1.5;
   color: var(--muted);
 }
@@ -1382,3 +1382,340 @@ input[type="date"].input {
     transition-duration: .001ms !important;
   }
 }
+
+/* ==========================================================================
+   Дополнения: баннеры, онбординг, фокус, ступенчатая цель, статистика
+   ========================================================================== */
+
+/* ---------- Баннер обновления и ошибки сохранения ---------- */
+#update-root {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 75;
+  display: flex;
+  justify-content: center;
+  padding: calc(10px + env(safe-area-inset-top)) 12px 0;
+  pointer-events: none;
+}
+
+.update-banner {
+  pointer-events: auto;
+  width: 100%;
+  max-width: 496px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #1d2740;
+  border: 1px solid rgba(127, 156, 245, .45);
+  border-radius: 18px;
+  padding: 12px 14px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, .5);
+  animation: fadeIn .2s ease;
+}
+
+.update-banner span {
+  flex: 1;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.update-banner .btn {
+  flex-shrink: 0;
+}
+
+.save-error {
+  background: rgba(239, 138, 138, .12);
+  border: 1px solid rgba(239, 138, 138, .4);
+  color: #ffd9d9;
+  border-radius: 16px;
+  padding: 12px 14px;
+  font-size: 13.5px;
+  line-height: 1.45;
+  margin-bottom: 12px;
+}
+
+/* ---------- Баннер «Это вкладка браузера» ---------- */
+.install-banner {
+  border-color: rgba(246, 200, 122, .4);
+  background: #1b2133;
+}
+
+.install-banner strong {
+  display: block;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--accent);
+  margin-bottom: 4px;
+}
+
+.install-banner p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* ---------- Онбординг-чек-лист ---------- */
+.onboard-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.onboard-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 10px 12px;
+  color: var(--text);
+  font: inherit;
+}
+
+button.onboard-item {
+  cursor: pointer;
+}
+
+button.onboard-item:active {
+  transform: scale(.99);
+}
+
+.onboard-check {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1.5px solid var(--dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+  font-size: 13px;
+  line-height: 1;
+  color: transparent;
+}
+
+.onboard-item.done .onboard-check {
+  background: var(--green);
+  border-color: transparent;
+  color: #07200f;
+}
+
+.onboard-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.onboard-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.onboard-desc {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+/* ---------- Ступенчатая цель и фокус ---------- */
+.step-note {
+  font-size: 12.5px;
+  color: var(--muted);
+  text-align: center;
+  line-height: 1.45;
+  margin: 10px 0 0;
+}
+
+.hero .step-note {
+  margin: -4px 0 14px;
+}
+
+.step-note b {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.link-btn.accent {
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 14.5px;
+  margin-top: 2px;
+}
+
+.hero-night .link-btn.accent {
+  margin-top: 0;
+  margin-bottom: 2px;
+}
+
+.focus-card .card-head {
+  margin-bottom: 8px;
+}
+
+.focus-title {
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.3;
+  margin: 0 0 6px;
+}
+
+.focus-desc {
+  font-size: 14px;
+  color: var(--muted);
+  line-height: 1.5;
+  margin: 0 0 12px;
+}
+
+.focus-progress {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 0 0 6px;
+  line-height: 1.4;
+}
+
+.focus-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.focus-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  background: var(--card-2);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 12px 14px;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.focus-option[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: rgba(246, 200, 122, .1);
+}
+
+.focus-option strong {
+  display: block;
+  font-size: 14.5px;
+  font-weight: 650;
+  margin-bottom: 2px;
+  line-height: 1.3;
+}
+
+.focus-option span {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.compare-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.compare-row {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 8px;
+  align-items: baseline;
+  background: var(--bg-soft);
+  border-radius: 12px;
+  padding: 9px 12px;
+}
+
+.compare-label {
+  font-size: 13.5px;
+  color: var(--muted);
+}
+
+.compare-val {
+  font-size: 14.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.compare-delta {
+  font-size: 12.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  color: var(--green);
+}
+
+.compare-delta.bad {
+  color: var(--warn);
+}
+
+.compare-delta.flat {
+  color: var(--dim);
+}
+
+/* ---------- Статистика / графики ---------- */
+.chart-hit {
+  fill: transparent;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.howto .stats-grid {
+  margin: 4px 0 12px;
+}
+
+.stats-main {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.stats-main .stat-card {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.stats-main .stat-label {
+  margin-bottom: 2px;
+}
+
+.stats-main .stat-value {
+  font-size: 27px;
+}
+
+.legend-note {
+  font-size: 12px;
+  color: var(--dim);
+  line-height: 1.4;
+  margin-top: 6px;
+}
+
+/* Дополнения v1.1: подсказки, группы корреляций, детали статистики */
+.sheet-hint { font-size: 12.5px; line-height: 1.45; color: var(--dim); margin: -8px 0 16px; }
+.focus-options .focus-option { flex-direction: column; gap: 3px; }
+.stats-more { margin: 0 0 14px; }
+.corr-groups { display: flex; flex-direction: column; gap: 4px; margin: 0 0 8px; }
+.corr-group-line { font-size: 13.5px; line-height: 1.45; color: var(--muted); }
+.corr-group-line b { color: var(--text); font-weight: 650; }
+.howto .tips-list { margin: 4px 0 12px; }
+.rem-stale { color: var(--warn); font-weight: 600; }
