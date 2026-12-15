@@ -456,7 +456,7 @@ test('validateTimes: подъём не позже засыпания → оши�
 
 test('validateTimes: засыпание раньше отбоя → ошибка', () => {
   const t = times(local(2026, 12, 15, 23, 30), local(2026, 12, 15, 23, 0), local(2026, 12, 16, 9, 0));
-  assert.equal(validateTimes(t), 'Засыпание не может быть раньше, чем ты лёг(ла)');
+  assert.equal(validateTimes(t), 'Засыпание не может быть раньше, чем ты лёг');
 });
 
 test('validateTimes: ночь длиннее 24 часов → ошибка, ровно 24 часа допустимо', () => {

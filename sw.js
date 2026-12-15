@@ -1,5 +1,5 @@
 /* ХочуСпать — offline service worker (app shell cache, stale-while-revalidate) */
-const CACHE = 'hochuspat-v1';
+const CACHE = 'hochuspat-v2';
 const ASSETS = [
   './',
   './index.html',

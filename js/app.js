@@ -24,7 +24,7 @@ let toastTimer = null;
 
 const MOON_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20.5 14.2A8.7 8.7 0 0 1 9.8 3.5a8.7 8.7 0 1 0 10.7 10.7Z"/></svg>';
 const SCREEN_OPTS = [[0, '0'], [15, '15 мин'], [30, '30 мин'], [60, '1 ч'], [90, '1,5 ч'], [120, '2 ч+']];
-const NAP_OPTS = [[0, 'Не спал(а)'], [20, '20 мин'], [40, '40 мин'], [60, '1 ч'], [90, '1,5 ч+']];
+const NAP_OPTS = [[0, 'Не спал'], [20, '20 мин'], [40, '40 мин'], [60, '1 ч'], [90, '1,5 ч+']];
 const SCALE_TEXT = {
   mood: ['Плохо', 'Так себе', 'Нормально', 'Хорошо', 'Отлично'],
   stress: ['Спокойно', 'Слегка', 'Средне', 'Напряжённо', 'Очень напряжённо'],
@@ -128,27 +128,27 @@ function activeCard(now) {
     return `<section class="card hero late">
       <div class="hero-kicker">Запись открыта</div>
       <h2 class="hero-title">Ночь затянулась</h2>
-      <p class="hero-text">Ты нажал(а) «Иду спать» ${fmtDateShort(toLocalDate(bed))} в ${fmtClock(clockOf(bed))}, а запись всё ещё открыта. Похоже, забыл(а) отметить подъём.</p>
+      <p class="hero-text">Ты нажал «Иду спать» ${fmtDateShort(toLocalDate(bed))} в ${fmtClock(clockOf(bed))}, а запись всё ещё открыта. Похоже, забыл отметить подъём.</p>
       <button type="button" class="btn primary btn-block" data-action="finish-night">Завершить и заполнить</button>
       <button type="button" class="btn ghost btn-block danger" data-action="cancel-night">Удалить эту ночь</button>
     </section>`;
   }
 
   const events = (a.events || []).map(e =>
-    `<span class="event-pill${e.type === 'phone' ? ' phone' : ''}">${fmtClock(clockOf(e.at))} · ${e.type === 'phone' ? 'телефон' : 'проснулся(ась)'}</span>`
+    `<span class="event-pill${e.type === 'phone' ? ' phone' : ''}">${fmtClock(clockOf(e.at))} · ${e.type === 'phone' ? 'телефон' : 'проснулся'}</span>`
   ).join('');
 
   return `<section class="card hero hero-night">
     <div class="night-top"><span class="pill">Ночь идёт</span><span class="muted">${fmtDur(inBedMin)} в постели</span></div>
     <div class="night-clock">${fmtClock(nowClock(now))}</div>
-    <p class="hero-text">Лёг(ла) в ${fmtClock(clockOf(bed))}. Яркость экрана — на минимум, а лучше сразу закрыть приложение.</p>
+    <p class="hero-text">Лёг в ${fmtClock(clockOf(bed))}. Яркость экрана — на минимум, а лучше сразу закрыть приложение.</p>
     ${events ? `<div class="events">${events}</div>` : ''}
-    <button type="button" class="btn primary btn-block" data-action="finish-night">Проснулся(ась) окончательно</button>
+    <button type="button" class="btn primary btn-block" data-action="finish-night">Проснулся окончательно</button>
     <div class="row2">
-      <button type="button" class="btn secondary" data-action="night-event" data-kind="awake">Проснулся(ась) ночью</button>
+      <button type="button" class="btn secondary" data-action="night-event" data-kind="awake">Проснулся ночью</button>
       <button type="button" class="btn secondary" data-action="night-event" data-kind="phone">Сижу в телефоне</button>
     </div>
-    <p class="tiny">Открыл(а) приложение ночью — просто отметься и возвращайся в постель. Если взял(а) телефон, поставь себе лимит 10 минут.</p>
+    <p class="tiny">Открыл приложение ночью — просто отметься и возвращайся в постель. Если взял телефон, поставь себе лимит 10 минут.</p>
     <button type="button" class="link-btn danger" data-action="cancel-night">Отменить ночь</button>
   </section>`;
 }
@@ -168,7 +168,7 @@ function nightSummaryCard(rec, title) {
       <div class="last-item"><span class="last-val">${Math.round(m.efficiency)}%</span><span class="last-label">эффективность</span></div>
       ${awake}
     </div>
-    <p class="last-meta">Лёг(ла) в ${fmtClock(m.bedClock)} · уснул(а) в ${fmtClock(m.sleepClock)} · подъём в ${fmtClock(m.wakeClock)} · в постели ${fmtDur(m.timeInBed)}</p>
+    <p class="last-meta">Лёг в ${fmtClock(m.bedClock)} · уснул в ${fmtClock(m.sleepClock)} · подъём в ${fmtClock(m.wakeClock)} · в постели ${fmtDur(m.timeInBed)}</p>
   </section>`;
 }
 
@@ -181,7 +181,7 @@ function lastNightCard(today, now) {
   const wake = hhmmToMin(s.targetWake);
   if (mins >= wake && mins < Math.min(wake + 9 * 60, 1439)) {
     return `<section class="card empty">
-      <p>За прошлую ночь записи нет. Если забыл(а) отметиться — добавь вручную, это займёт полминуты.</p>
+      <p>За прошлую ночь записи нет. Если забыл отметиться — добавь вручную, это займёт полминуты.</p>
       <button type="button" class="btn secondary btn-block" data-action="add-manual">Добавить ночь вручную</button>
     </section>`;
   }
@@ -269,16 +269,16 @@ function morningSheet() {
   const evCount = a && a.events ? a.events.length : 0;
   return `<div class="sheet-grab"></div>
   <div class="sheet-head"><h2>Доброе утро</h2><button type="button" class="icon-btn" data-action="close-sheet" aria-label="Позже">✕</button></div>
-  <p class="sheet-sub">Запиши, как прошла ночь. Время можно поправить, если открыл(а) приложение не сразу.</p>
+  <p class="sheet-sub">Запиши, как прошла ночь. Время можно поправить, если открыл приложение не сразу.</p>
   <div class="time-grid">
-    <label class="time-field"><span>Проснулся(ась) в</span><input class="input" type="time" value="${d.wakeTime}" data-sheet-field="wakeTime"></label>
-    <label class="time-field"><span>Уснул(а) примерно в</span><input class="input" type="time" value="${d.sleepTime}" data-sheet-field="sleepTime"></label>
+    <label class="time-field"><span>Проснулся в</span><input class="input" type="time" value="${d.wakeTime}" data-sheet-field="wakeTime"></label>
+    <label class="time-field"><span>Уснул примерно в</span><input class="input" type="time" value="${d.sleepTime}" data-sheet-field="sleepTime"></label>
   </div>
   ${scaleField('quality', 'Качество сна', ['Ужасно', 'Отлично'], d.quality)}
   ${scaleField('moodMorning', 'Настроение утром', ['Разбитое', 'Отличное'], d.moodMorning)}
   ${scaleField('energy', 'Энергия', ['Нет сил', 'Полон сил'], d.energy)}
   <button type="button" class="btn primary btn-block" data-action="save-morning">Сохранить ночь</button>
-  <p class="sheet-foot">Лёг(ла) в ${fmtClock(clockOf(a.bedAt))}${evCount ? ` · ночных отметок: ${evCount}` : ''}</p>`;
+  <p class="sheet-foot">Лёг в ${fmtClock(clockOf(a.bedAt))}${evCount ? ` · ночных отметок: ${evCount}` : ''}</p>`;
 }
 
 function nightFormSheet() {
@@ -286,7 +286,7 @@ function nightFormSheet() {
   const editing = !!sheet.editId;
   return `<div class="sheet-grab"></div>
   <div class="sheet-head"><h2>${editing ? 'Ночь' : 'Добавить ночь'}</h2><button type="button" class="icon-btn" data-action="close-sheet" aria-label="Закрыть">✕</button></div>
-  <p class="sheet-sub">Дата — утро после ночи. Отбой — когда лёг(ла) в постель, засыпание — когда примерно уснул(а). Оценки можно не заполнять.</p>
+  <p class="sheet-sub">Дата — утро после ночи. Отбой — когда лёг в постель, засыпание — когда примерно уснул. Оценки можно не заполнять.</p>
   <div class="time-grid">
     <label class="time-field"><span>Дата утра</span><input class="input" type="date" value="${d.date}" data-sheet-field="date"></label>
   </div>
@@ -337,7 +337,7 @@ function startSleep() {
   persist();
   closeSheet();
   render();
-  toast('Спокойной ночи. Утром нажми «Проснулся(ась)».');
+  toast('Спокойной ночи. Утром нажми «Проснулся».');
 }
 
 function logNightEvent(kind) {

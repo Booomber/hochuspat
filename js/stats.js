@@ -143,7 +143,7 @@ export function validateTimes({ bedAt, sleepAt, wakeAt }) {
   const s = new Date(sleepAt).getTime();
   const w = new Date(wakeAt).getTime();
   if (!(w > s)) return 'Подъём должен быть позже времени засыпания';
-  if (!(s >= b)) return 'Засыпание не может быть раньше, чем ты лёг(ла)';
+  if (!(s >= b)) return 'Засыпание не может быть раньше, чем ты лёг';
   if (w - b > 24 * 3600000) return 'Слишком долго: проверь дату и время';
   if (w - b < 15 * MIN) return 'Слишком короткая ночь: проверь время';
   return null;
