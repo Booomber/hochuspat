@@ -1550,13 +1550,16 @@ function setupServiceWorker() {
   });
   navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then(reg => {
     swRegistration = reg;
-    if (reg.waiting && navigator.serviceWorker.controller) showUpdateBanner();
+    const check = () => {
+      if (reg.waiting && navigator.serviceWorker.controller) showUpdateBanner();
+    };
+    check();
+    // Воркер мог начать установку ещё до того, как мы повесили обработчик updatefound,
+    // поэтому отдельно слушаем уже устанавливающийся воркер.
+    if (reg.installing) reg.installing.addEventListener('statechange', check);
     reg.addEventListener('updatefound', () => {
       const nw = reg.installing;
-      if (!nw) return;
-      nw.addEventListener('statechange', () => {
-        if (nw.state === 'installed' && navigator.serviceWorker.controller) showUpdateBanner();
-      });
+      if (nw) nw.addEventListener('statechange', check);
     });
     reg.update().catch(() => {});
   }).catch(() => {});
@@ -1761,6 +1764,7 @@ document.addEventListener('keydown', e => {
 });
 
 function tick() {
+  if (!updateReady && swRegistration && swRegistration.waiting && navigator.serviceWorker.controller) showUpdateBanner();
   const now = new Date();
   const key = clockKeyOf(now);
   if (key === lastClockKey) return;

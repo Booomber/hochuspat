@@ -1,7 +1,7 @@
 /* ХочуСпать — offline service worker (app shell cache, stale-while-revalidate).
    Новый воркер ждёт, пока страница не попросит его активировать (сообщение SKIP_WAITING),
    чтобы обновление происходило по кнопке «Обновить», а не посреди заполнения формы. */
-const CACHE = 'hochuspat-v3';
+const CACHE = 'hochuspat-v4';
 const ASSETS = [
   './',
   './index.html',
