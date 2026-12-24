@@ -141,23 +141,29 @@ function sanitizeEvents(raw) {
   return out;
 }
 
-function sanitizeEvening(raw) {
+function sanitizeEvening(raw, legacyMorning) {
   const src = isPlainObject(raw) ? raw : {};
+  const legacy = isPlainObject(legacyMorning) ? legacyMorning : {};
   return {
     mood: intInRangeOrNull(src.mood, 1, 5),
     stress: intInRangeOrNull(src.stress, 1, 5),
     screenMin: roundedNumberInRangeOrNull(src.screenMin, 0, 1440),
     napMin: roundedNumberInRangeOrNull(src.napMin, 0, 1440),
+    energyDay:
+      intInRangeOrNull(src.energyDay, 1, 5) ?? intInRangeOrNull(legacy.energy, 1, 5),
+    caffeine: intInRangeOrNull(src.caffeine, 0, 2),
+    alcohol: intInRangeOrNull(src.alcohol, 0, 2),
   };
 }
 
 function sanitizeMorning(raw) {
   const src = isPlainObject(raw) ? raw : {};
   return {
-    quality: intInRangeOrNull(src.quality, 1, 5),
+    recovery:
+      intInRangeOrNull(src.recovery, 1, 5) ?? intInRangeOrNull(src.quality, 1, 5),
     mood: intInRangeOrNull(src.mood, 1, 5),
-    energy: intInRangeOrNull(src.energy, 1, 5),
     wasoMin: roundedNumberInRangeOrNull(src.wasoMin, 0, 720),
+    phoneNight: roundedNumberInRangeOrNull(src.phoneNight, 0, 3),
   };
 }
 
@@ -191,7 +197,7 @@ export function sanitizeNight(raw) {
     sleepAt: raw.sleepAt,
     wakeAt: raw.wakeAt,
     events: sanitizeEvents(raw.events),
-    evening: sanitizeEvening(raw.evening),
+    evening: sanitizeEvening(raw.evening, raw.morning),
     morning: sanitizeMorning(raw.morning),
     focus: sanitizeNightFocus(raw.focus),
     createdAt: isValidTimestamp(raw.createdAt) ? raw.createdAt : raw.bedAt,
@@ -208,7 +214,7 @@ export function sanitizeActive(raw) {
     id: typeof raw.id === 'string' && ID_RE.test(raw.id) ? raw.id : uid(),
     date: raw.date,
     bedAt: raw.bedAt,
-    evening: sanitizeEvening(raw.evening),
+    evening: sanitizeEvening(raw.evening, null),
     events: sanitizeEvents(raw.events),
     focusKey:
       typeof raw.focusKey === 'string' && FOCUS_KEY_RE.test(raw.focusKey) ? raw.focusKey : null,

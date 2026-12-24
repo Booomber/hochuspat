@@ -72,8 +72,8 @@ function makeNight(overrides = {}) {
     sleepAt: '2024-05-01T23:50:00.000Z',
     wakeAt: '2024-05-02T06:30:00.000Z',
     events: [{ at: '2024-05-02T01:00:00.000Z', type: 'awake' }],
-    evening: { mood: 3, stress: 2, screenMin: 45, napMin: 0 },
-    morning: { quality: 4, mood: 4, energy: 3, wasoMin: 20 },
+    evening: { mood: 3, stress: 2, screenMin: 45, napMin: 0, energyDay: 4, caffeine: 1, alcohol: 0 },
+    morning: { recovery: 4, mood: 4, wasoMin: 20, phoneNight: 1 },
     focus: { key: 'screen_off', followed: true },
     createdAt: '2024-05-01T23:30:00.000Z',
     updatedAt: '2024-05-02T06:35:00.000Z',
@@ -86,12 +86,20 @@ function makeActive(overrides = {}) {
     id: 'a1',
     date: '2024-05-03',
     bedAt: '2024-05-02T23:30:00.000Z',
-    evening: { mood: 2, stress: 3, screenMin: 30, napMin: 10 },
+    evening: { mood: 2, stress: 3, screenMin: 30, napMin: 10, energyDay: 3, caffeine: 1, alcohol: 0 },
     events: [{ at: '2024-05-03T01:00:00.000Z', type: 'phone' }],
     focusKey: 'wind_down',
     focusFollowed: false,
     ...overrides,
   };
+}
+
+function makeOldNight(overrides = {}) {
+  return makeNight({
+    evening: { mood: 3, stress: 2, screenMin: 45, napMin: 0 },
+    morning: { quality: 4, mood: 4, energy: 3, wasoMin: 20 },
+    ...overrides,
+  });
 }
 
 const NIGHT_KEYS = [
@@ -434,36 +442,79 @@ test('sanitizeNight: events фильтруются, нормализуются �
 test('sanitizeNight: evening и morning проверяют границы и округляют минуты', () => {
   const res = sanitizeNight(
     makeNight({
-      evening: { mood: 5, stress: 1, screenMin: 1440, napMin: 59.6 },
-      morning: { quality: 1, mood: 5, energy: 3, wasoMin: 719.6 },
+      evening: {
+        mood: 5,
+        stress: 1,
+        screenMin: 1440,
+        napMin: 59.6,
+        energyDay: 4,
+        caffeine: 2,
+        alcohol: 1,
+      },
+      morning: { recovery: 1, mood: 5, wasoMin: 719.6, phoneNight: 3 },
     }),
   );
-  assert.deepEqual(res.evening, { mood: 5, stress: 1, screenMin: 1440, napMin: 60 });
-  assert.deepEqual(res.morning, { quality: 1, mood: 5, energy: 3, wasoMin: 720 });
+  assert.deepEqual(res.evening, {
+    mood: 5,
+    stress: 1,
+    screenMin: 1440,
+    napMin: 60,
+    energyDay: 4,
+    caffeine: 2,
+    alcohol: 1,
+  });
+  assert.deepEqual(res.morning, { recovery: 1, mood: 5, wasoMin: 720, phoneNight: 3 });
 
   const zeros = sanitizeNight(
     makeNight({
-      evening: { mood: 0, stress: 6, screenMin: 0, napMin: 1440 },
-      morning: { quality: 0, mood: 6, energy: 2.5, wasoMin: 0 },
+      evening: { mood: 0, stress: 6, screenMin: 0, napMin: 1440, energyDay: 0, caffeine: 3, alcohol: 3 },
+      morning: { recovery: 0, mood: 6, wasoMin: 0, phoneNight: 4 },
     }),
   );
-  assert.deepEqual(zeros.evening, { mood: null, stress: null, screenMin: 0, napMin: 1440 });
-  assert.deepEqual(zeros.morning, { quality: null, mood: null, energy: null, wasoMin: 0 });
+  assert.deepEqual(zeros.evening, {
+    mood: null,
+    stress: null,
+    screenMin: 0,
+    napMin: 1440,
+    energyDay: null,
+    caffeine: null,
+    alcohol: null,
+  });
+  assert.deepEqual(zeros.morning, { recovery: null, mood: null, wasoMin: 0, phoneNight: null });
 
   const strings = sanitizeNight(
     makeNight({
-      evening: { mood: '3', stress: '2', screenMin: '10', napMin: Infinity },
-      morning: { quality: '4', mood: null, energy: -1, wasoMin: 721 },
+      evening: {
+        mood: '3',
+        stress: '2',
+        screenMin: '10',
+        napMin: Infinity,
+        energyDay: '5',
+        caffeine: '1',
+        alcohol: 1.5,
+      },
+      morning: { recovery: '4', mood: null, wasoMin: 721, phoneNight: '-1' },
     }),
   );
-  assert.deepEqual(strings.evening, { mood: null, stress: null, screenMin: null, napMin: null });
-  assert.deepEqual(strings.morning, { quality: null, mood: null, energy: null, wasoMin: null });
+  assert.deepEqual(strings.evening, {
+    mood: null,
+    stress: null,
+    screenMin: null,
+    napMin: null,
+    energyDay: null,
+    caffeine: null,
+    alcohol: null,
+  });
+  assert.deepEqual(strings.morning, { recovery: null, mood: null, wasoMin: null, phoneNight: null });
 
   assert.deepEqual(sanitizeNight(makeNight({ evening: { screenMin: -1, napMin: 1441 } })).evening, {
     mood: null,
     stress: null,
     screenMin: null,
     napMin: null,
+    energyDay: null,
+    caffeine: null,
+    alcohol: null,
   });
 
   // отсутствующие/битые evening и morning превращаются в объект из null
@@ -472,13 +523,111 @@ test('sanitizeNight: evening и morning проверяют границы и о�
     stress: null,
     screenMin: null,
     napMin: null,
+    energyDay: null,
+    caffeine: null,
+    alcohol: null,
   });
   assert.deepEqual(sanitizeNight(makeNight({ morning: 'bad' })).morning, {
-    quality: null,
+    recovery: null,
     mood: null,
-    energy: null,
     wasoMin: null,
+    phoneNight: null,
   });
+});
+
+test('sanitizeNight: старый формат мигрирует в канонический', () => {
+  const res = sanitizeNight(makeOldNight());
+  assert.deepEqual(res.evening, {
+    mood: 3,
+    stress: 2,
+    screenMin: 45,
+    napMin: 0,
+    energyDay: 3,
+    caffeine: null,
+    alcohol: null,
+  });
+  assert.deepEqual(res.morning, { recovery: 4, mood: 4, wasoMin: 20, phoneNight: null });
+  assert.equal('quality' in res.morning, false);
+  assert.equal('energy' in res.morning, false);
+  assert.deepEqual(Object.keys(res.evening).sort(), [
+    'alcohol',
+    'caffeine',
+    'energyDay',
+    'mood',
+    'napMin',
+    'screenMin',
+    'stress',
+  ]);
+  assert.deepEqual(Object.keys(res.morning).sort(), ['mood', 'phoneNight', 'recovery', 'wasoMin']);
+});
+
+test('sanitizeNight: новые поля приоритетнее legacy, битые новые падают на legacy', () => {
+  const both = sanitizeNight(
+    makeNight({
+      evening: { mood: 2, stress: 1, screenMin: 10, napMin: 5, energyDay: 5, caffeine: 2, alcohol: 2 },
+      morning: { recovery: 5, mood: 2, wasoMin: 10, phoneNight: 2, quality: 1, energy: 1 },
+    }),
+  );
+  assert.equal(both.morning.recovery, 5);
+  assert.equal(both.evening.energyDay, 5);
+  assert.equal('quality' in both.morning, false);
+  assert.equal('energy' in both.morning, false);
+  assert.equal('energy' in both.evening, false);
+
+  const badNew = sanitizeNight(
+    makeNight({
+      evening: { energyDay: 9 },
+      morning: { recovery: 0, quality: 3, energy: 2 },
+    }),
+  );
+  assert.equal(badNew.morning.recovery, 3);
+  assert.equal(badNew.evening.energyDay, 2);
+
+  const strings = sanitizeNight(
+    makeNight({
+      evening: { energyDay: '5' },
+      morning: { recovery: '5', quality: 2, energy: 4 },
+    }),
+  );
+  assert.equal(strings.morning.recovery, 2);
+  assert.equal(strings.evening.energyDay, 4);
+});
+
+test('sanitizeNight: границы recovery, phoneNight, caffeine, alcohol, energyDay и wasoMin', () => {
+  const at = (patch) => sanitizeNight(makeNight(patch));
+
+  assert.equal(at({ morning: { recovery: 1 } }).morning.recovery, 1);
+  assert.equal(at({ morning: { recovery: 5 } }).morning.recovery, 5);
+  for (const bad of [0, 6, 1.5, '3', null, undefined]) {
+    assert.equal(at({ morning: { recovery: bad } }).morning.recovery, null, `recovery=${String(bad)}`);
+  }
+
+  assert.equal(at({ morning: { phoneNight: 0 } }).morning.phoneNight, 0);
+  assert.equal(at({ morning: { phoneNight: 3 } }).morning.phoneNight, 3);
+  assert.equal(at({ morning: { phoneNight: 1.5 } }).morning.phoneNight, 2);
+  for (const bad of [4, -1, -0.4, 3.4, '1', null, undefined]) {
+    assert.equal(at({ morning: { phoneNight: bad } }).morning.phoneNight, null, `phoneNight=${String(bad)}`);
+  }
+
+  for (const field of ['caffeine', 'alcohol']) {
+    assert.equal(at({ evening: { [field]: 0 } }).evening[field], 0);
+    assert.equal(at({ evening: { [field]: 2 } }).evening[field], 2);
+    for (const bad of [3, -1, 1.5, '1', null, undefined]) {
+      assert.equal(at({ evening: { [field]: bad } }).evening[field], null, `${field}=${String(bad)}`);
+    }
+  }
+
+  assert.equal(at({ evening: { energyDay: 1 } }).evening.energyDay, 1);
+  assert.equal(at({ evening: { energyDay: 5 } }).evening.energyDay, 5);
+  for (const bad of [0, 6, 2.5, '3', null, undefined]) {
+    assert.equal(at({ evening: { energyDay: bad } }).evening.energyDay, null, `energyDay=${String(bad)}`);
+  }
+
+  assert.equal(at({ morning: { wasoMin: 0 } }).morning.wasoMin, 0);
+  assert.equal(at({ morning: { wasoMin: 720 } }).morning.wasoMin, 720);
+  assert.equal(at({ morning: { wasoMin: 719.6 } }).morning.wasoMin, 720);
+  assert.equal(at({ morning: { wasoMin: 721 } }).morning.wasoMin, null);
+  assert.equal(at({ morning: { wasoMin: -1 } }).morning.wasoMin, null);
 });
 
 test('sanitizeNight: focus, createdAt и updatedAt', () => {
@@ -542,7 +691,15 @@ test('sanitizeActive: валидный объект очищается, id ге�
     date: '2024-05-03',
   });
   assert.match(minimal.id, /^[a-zA-Z0-9_-]{1,40}$/);
-  assert.deepEqual(minimal.evening, { mood: null, stress: null, screenMin: null, napMin: null });
+  assert.deepEqual(minimal.evening, {
+    mood: null,
+    stress: null,
+    screenMin: null,
+    napMin: null,
+    energyDay: null,
+    caffeine: null,
+    alcohol: null,
+  });
   assert.deepEqual(minimal.events, []);
   assert.equal(minimal.focusKey, null);
   assert.equal(minimal.focusFollowed, null);
@@ -577,7 +734,7 @@ test('sanitizeActive: focusKey/focusFollowed, evening и events', () => {
 
   const cleaned = sanitizeActive(
     makeActive({
-      evening: { mood: 9, stress: 4, screenMin: 30.6, napMin: -1 },
+      evening: { mood: 9, stress: 4, screenMin: 30.6, napMin: -1, energyDay: 5, caffeine: 2, alcohol: 1 },
       events: [
         { at: '2024-05-03T01:00:00.000Z', type: 'phone' },
         { at: 'bad', type: 'awake' },
@@ -585,11 +742,88 @@ test('sanitizeActive: focusKey/focusFollowed, evening и events', () => {
       ],
     }),
   );
-  assert.deepEqual(cleaned.evening, { mood: null, stress: 4, screenMin: 31, napMin: null });
+  assert.deepEqual(cleaned.evening, {
+    mood: null,
+    stress: 4,
+    screenMin: 31,
+    napMin: null,
+    energyDay: 5,
+    caffeine: 2,
+    alcohol: 1,
+  });
   assert.deepEqual(cleaned.events, [
     { at: '2024-05-03T01:00:00.000Z', type: 'phone' },
     { at: '2024-05-03T02:00:00.000Z', type: 'awake' },
   ]);
+});
+
+test('sanitizeActive: старый evening (4 поля) мигрирует, новые поля null', () => {
+  const res = sanitizeActive({
+    ...makeActive(),
+    evening: { mood: 2, stress: 3, screenMin: 30, napMin: 10 },
+  });
+  assert.deepEqual(res.evening, {
+    mood: 2,
+    stress: 3,
+    screenMin: 30,
+    napMin: 10,
+    energyDay: null,
+    caffeine: null,
+    alcohol: null,
+  });
+  assert.deepEqual(Object.keys(res.evening).sort(), [
+    'alcohol',
+    'caffeine',
+    'energyDay',
+    'mood',
+    'napMin',
+    'screenMin',
+    'stress',
+  ]);
+  assert.deepEqual(Object.keys(res).sort(), [
+    'bedAt',
+    'date',
+    'evening',
+    'events',
+    'focusFollowed',
+    'focusKey',
+    'id',
+  ]);
+});
+
+test('sanitizeActive: новый evening валидируется по границам', () => {
+  const res = sanitizeActive(
+    makeActive({
+      evening: { mood: 1, stress: 5, screenMin: 0.4, napMin: 1440, energyDay: 5, caffeine: 2, alcohol: 2 },
+    }),
+  );
+  assert.deepEqual(res.evening, {
+    mood: 1,
+    stress: 5,
+    screenMin: 0,
+    napMin: 1440,
+    energyDay: 5,
+    caffeine: 2,
+    alcohol: 2,
+  });
+
+  const bad = sanitizeActive(
+    makeActive({
+      evening: { mood: 6, stress: 0, screenMin: -1, napMin: 1441, energyDay: 6, caffeine: 3, alcohol: -1 },
+    }),
+  );
+  assert.deepEqual(bad.evening, {
+    mood: null,
+    stress: null,
+    screenMin: null,
+    napMin: null,
+    energyDay: null,
+    caffeine: null,
+    alcohol: null,
+  });
+
+  assert.equal(sanitizeActive(makeActive({ evening: { energyDay: 1.5 } })).evening.energyDay, null);
+  assert.equal(sanitizeActive(makeActive({ evening: { energyDay: '3' } })).evening.energyDay, null);
 });
 
 // ---------- sanitizeFocus ----------
@@ -693,6 +927,26 @@ test('sanitizeState: nights — отброшенные считаются, ду�
   assert.deepEqual(state.nights.map((n) => n.date), ['2024-01-10', '2024-05-03', '2024-05-04']);
   // исходный массив не мутирован
   assert.equal(raw.nights[0].id, 'old');
+});
+
+test('sanitizeState: ночи старого формата загружаются и мигрируют в канонический', () => {
+  const oldNight = makeOldNight({ id: 'legacy', date: '2024-05-02' });
+  const { state, rejected } = sanitizeState({ nights: [oldNight, { date: '2024-05-03' }] });
+  assert.equal(rejected, 1);
+  assert.equal(state.nights.length, 1);
+  const n = state.nights[0];
+  assert.deepEqual(n.evening, {
+    mood: 3,
+    stress: 2,
+    screenMin: 45,
+    napMin: 0,
+    energyDay: 3,
+    caffeine: null,
+    alcohol: null,
+  });
+  assert.deepEqual(n.morning, { recovery: 4, mood: 4, wasoMin: 20, phoneNight: null });
+  assert.equal('quality' in n.morning, false);
+  assert.equal('energy' in n.morning, false);
 });
 
 test('sanitizeState: не-массив nights превращается в пустой массив без rejected', () => {
@@ -952,6 +1206,52 @@ test('loadState: битые ночи отбрасываются, loadRejected с
   assert.equal(state.nights.length, 1);
   assert.equal(state.nights[0].id, 'ok');
   assert.equal(state.meta.loadRejected, 4);
+});
+
+test('loadState: старое состояние с ночами и active старого формата мигрирует', () => {
+  setStored(
+    JSON.stringify({
+      version: 1,
+      nights: [
+        makeOldNight({ id: 'old-1', date: '2024-05-01' }),
+        makeOldNight({ id: 'old-2', date: '2024-05-02' }),
+        { date: '2024-05-03' },
+      ],
+      active: {
+        id: 'a-old',
+        date: '2024-05-04',
+        bedAt: '2024-05-03T23:30:00.000Z',
+        evening: { mood: 2, stress: 3, screenMin: 30, napMin: 10 },
+        events: [],
+        focusKey: 'wind_down',
+        focusFollowed: false,
+      },
+    }),
+  );
+  const state = loadState();
+  assert.equal(state.meta.loadRejected, 1);
+  assert.deepEqual(state.nights.map((n) => n.id), ['old-1', 'old-2']);
+  assert.deepEqual(state.nights[0].evening, {
+    mood: 3,
+    stress: 2,
+    screenMin: 45,
+    napMin: 0,
+    energyDay: 3,
+    caffeine: null,
+    alcohol: null,
+  });
+  assert.deepEqual(state.nights[0].morning, { recovery: 4, mood: 4, wasoMin: 20, phoneNight: null });
+  assert.deepEqual(state.nights.map((n) => n.morning.recovery), [4, 4]);
+  assert.deepEqual(state.active.evening, {
+    mood: 2,
+    stress: 3,
+    screenMin: 30,
+    napMin: 10,
+    energyDay: null,
+    caffeine: null,
+    alcohol: null,
+  });
+  assert.equal('quality' in state.nights[0].morning, false);
 });
 
 test('loadState: дубликаты по date схлопываются и сортируются', () => {

@@ -13,7 +13,9 @@ import {
   targetBedtimeMin, expectedWakeDate, signedClockDiff,
   buildManualTimes, buildSessionTimes, validateTimes,
   nightMetrics, circularMean, circularStd,
+  morningRecovery, eveningEnergyDay, nightPhoneLevel,
   summarize, pearson, spearman, corrPValue, correlations, correlationStrength,
+  earlyComparisons,
   CORR_MIN_N, CORR_MIN_R, CORR_MAX_P, CORR_PRELIMINARY_N,
   BASELINE_NIGHTS, STEP_MIN, GOOD_STREAK, BAD_STREAK, LATENCY_GOOD,
   SE_GOOD_WASO, SE_GOOD_NO_WASO, MIN_WINDOW, MAX_WINDOW,
@@ -812,6 +814,7 @@ test('summarize: пустой набор и только ночи вне окн�
     'avgSleepMin', 'avgTimeInBed', 'avgLatency', 'avgEfficiency',
     'avgBedClock', 'avgWakeClock', 'avgSleepClock',
     'stdBedMin', 'stdWakeMin', 'consistency', 'debtMin',
+    'avgRecovery', 'avgEnergyDay', 'avgPhoneNights',
     'avgQuality', 'avgMoodMorning', 'avgEnergy', 'avgMoodEvening',
     'avgStress', 'avgScreenMin', 'avgNapMin',
   ]) {
@@ -1013,16 +1016,16 @@ test('correlations: сильная связь на 14 ночах, группы �
   const res = correlations(nights);
   assert.equal(res.length, 1);
   const sq = res[0];
-  assert.equal(sq.key, 'screen_quality');
+  assert.equal(sq.key, 'screen_recovery');
   assert.equal(sq.x, 'Экран перед сном');
-  assert.equal(sq.y, 'Качество сна');
+  assert.equal(sq.y, 'Восстановление');
   assert.equal(sq.n, 14);
   assert.ok(sq.r < -0.9, `ожидалась сильная отрицательная связь, получено r=${sq.r}`);
   closeTo(sq.r, spearman(screen, quality).r, 1e-12);
   assert.ok(sq.p < 0.01, `p=${sq.p}`);
   assert.equal(sq.strength, 'сильная');
   assert.equal(sq.preliminary, false);
-  assert.equal(sq.text, 'Чем больше экран перед сном, тем ниже оценка сна.');
+  assert.equal(sq.text, 'Чем больше экран перед сном, тем ниже восстановление.');
 
   assert.ok(Array.isArray(sq.groups) && sq.groups.length === 2);
   const ga = sq.groups.find(g => g.label === 'Экран до 30 мин');
@@ -1044,7 +1047,7 @@ test('correlations: 10–13 ночей → preliminary=true', () => {
   const res = correlations(nights);
   assert.equal(res.length, 1);
   const sq = res[0];
-  assert.equal(sq.key, 'screen_quality');
+  assert.equal(sq.key, 'screen_recovery');
   assert.equal(sq.n, 12);
   assert.ok(sq.p < CORR_MAX_P);
   assert.ok(Math.abs(sq.r) >= CORR_MIN_R);
@@ -1133,7 +1136,7 @@ test('correlations: сортировка по |r| убыв. и структур�
 
   const res = correlations(nights);
   const keys = res.map(c => c.key);
-  assert.ok(keys.includes('screen_sleep') && keys.includes('screen_quality'), keys.join(', '));
+  assert.ok(keys.includes('screen_sleep') && keys.includes('screen_recovery'), keys.join(', '));
   assert.equal(res.length, 3);
   for (const c of res) {
     assert.equal(typeof c.key, 'string');
@@ -1340,22 +1343,23 @@ test('buildAdvice: высокий стресс и низкое качество 
   const titles = cards.map(c => c.title);
 
   assert.ok(titles.includes('Стресс за день: 4,5 из 5'), `ожидалась карточка про стресс: ${titles.join(', ')}`);
-  assert.ok(titles.includes('Оценка качества сна: 2,0 из 5'), `ожидалась карточка про качество: ${titles.join(', ')}`);
+  assert.ok(titles.includes('Восстановление: 2,0 из 5'), `ожидалась карточка про восстановление: ${titles.join(', ')}`);
+  assert.ok(!titles.some(t => t.startsWith('Оценка качества сна')), 'старого заголовка про качество быть не должно');
   assert.ok(!titles.includes('Накопился недосып'));
   assert.ok(!titles.includes('Экран вечером'));
   assert.deepEqual(titles, [
     'Отбой близко к ступени',
     'Подъём стабильный',
     'Стресс за день: 4,5 из 5',
-    'Оценка качества сна: 2,0 из 5',
+    'Восстановление: 2,0 из 5',
   ]);
 
   const stress = cards.find(c => c.title === 'Стресс за день: 4,5 из 5');
   assert.match(stress.text, /Добавь 10 минут «выключения» до отбоя/);
   assert.match(stress.text, /вдох 4 с — выдох 6 с/);
-  const quality = cards.find(c => c.title === 'Оценка качества сна: 2,0 из 5');
-  assert.match(quality.text, /Средняя за 7 дней/);
-  assert.match(quality.text, /Начни с одного изменения за раз/);
+  const recovery = cards.find(c => c.title === 'Восстановление: 2,0 из 5');
+  assert.match(recovery.text, /Средняя за 7 дней/);
+  assert.match(recovery.text, /Начни с одного изменения за раз/);
   assert.ok(cards.length <= 6);
 });
 
@@ -1393,7 +1397,7 @@ test('buildAdvice: идеальный стабильный режим → поз
   assert.ok(restedTitles.includes('Подъём стабильный'), restedTitles.join(', '));
   const more = restedCards.find(c => c.title === 'Сон больше ориентира');
   assert.match(more.text, /В среднем 8 ч 40 мин — на 40 мин больше ориентира 8 ч\./);
-  assert.match(more.text, /Если качество низкое, дело не в количестве\./);
+  assert.match(more.text, /Если восстановление низкое, дело не в количестве\./);
   const early = restedCards.find(c => c.title === 'Отбой раньше ступени');
   assert.match(early.text, /Средний отбой — 00:15, на 30 мин раньше ступени \(00:45\)\./);
   assert.match(early.text, /не сдвигай подъём сильно позже на выходных/);
@@ -1448,13 +1452,13 @@ test('buildAdvice: «Экран перед сном» добавляет фра�
   const nights = screen.map((s, i) => corrNight(addDays(REF, -(13 - i)), s, 10, quality[i]));
 
   const corrs = correlations(nights, SETTINGS);
-  assert.ok(corrs.some(c => c.key === 'screen_quality' && !c.preliminary));
+  assert.ok(corrs.some(c => c.key === 'screen_recovery' && !c.preliminary));
 
   const cards = buildAdvice(nights, SETTINGS, REF);
   const screenCard = cards.find(c => c.title === 'Экран перед сном');
   assert.ok(screenCard, `ожидалась карточка про экран: ${cards.map(c => c.title).join(', ')}`);
   assert.match(screenCard.text, /В среднем 1 ч 40 мин за экраном в последние два часа перед сном\./);
-  assert.match(screenCard.text, /По твоим записям это уже связано с качеством\/длительностью сна — проверь экспериментом\./);
+  assert.match(screenCard.text, /По твоим записям это уже связано с восстановлением — проверь экспериментом\./);
   assert.match(screenCard.text, /Эксперимент на неделю: за 60 минут до отбоя телефон — на зарядку в другую комнату\./);
 });
 
@@ -2248,8 +2252,11 @@ test('computeFocusResult: medianQuality=null без оценок; deltas.quality
   const res = computeFocusResult(focus, [...base, ...exp], '2026-12-09');
   assert.equal(res.baseline.count, 2);
   assert.equal(res.baseline.medianQuality, null);
+  assert.equal(res.baseline.medianRecovery, null);
   assert.equal(res.experiment.medianQuality, 4.5);
+  assert.equal(res.experiment.medianRecovery, 4.5);
   assert.equal(res.deltas.quality, null);
+  assert.equal(res.deltas.recovery, null);
   // medianBedClock — обычная медиана clockOf(bedAt): (23:50 = 1430, 00:10 = 10) → 720.
   assert.equal(res.baseline.medianBedClock, 720);
   assert.equal(res.experiment.medianBedClock, 37.5);
@@ -2262,6 +2269,477 @@ test('computeFocusResult: medianQuality=null без оценок; deltas.quality
   assert.equal(res.notFollowedCount, 0);
   assert.equal(res.answeredCount, 0);
   assert.equal(res.enough, false);
+});
+
+// ============================================================
+// 17. Новые поля: восстановление, энергия за день, ночной телефон
+// ============================================================
+
+test('morningRecovery / eveningEnergyDay: канон, legacy-синонимы, приоритет и null', () => {
+  assert.equal(morningRecovery({ morning: { recovery: 4 } }), 4);
+  assert.equal(morningRecovery({ morning: { quality: 3 } }), 3, 'quality — legacy-синоним recovery');
+  assert.equal(morningRecovery({ morning: { recovery: 2, quality: 5 } }), 2, 'recovery приоритетнее quality');
+  assert.equal(morningRecovery({ morning: { recovery: null, quality: 5 } }), 5, 'null → fallback на quality');
+  assert.equal(morningRecovery({ morning: { recovery: '4' } }), 4, 'числовая строка принимается');
+  assert.equal(morningRecovery({ morning: {} }), null);
+  assert.equal(morningRecovery({}), null);
+  assert.equal(morningRecovery(null), null);
+  assert.equal(morningRecovery(undefined), null);
+  assert.equal(morningRecovery({ morning: { recovery: NaN, quality: 3 } }), null);
+  assert.equal(morningRecovery({ morning: { recovery: Infinity } }), null);
+  assert.equal(morningRecovery({ morning: { recovery: 'abc' } }), null);
+  assert.equal(morningRecovery({ morning: { recovery: '' } }), null);
+  assert.equal(morningRecovery({ morning: null }), null);
+
+  assert.equal(eveningEnergyDay({ evening: { energyDay: 5 } }), 5);
+  assert.equal(eveningEnergyDay({ morning: { energy: 4 } }), 4, 'morning.energy — legacy-синоним energyDay');
+  assert.equal(eveningEnergyDay({ evening: { energyDay: 5 }, morning: { energy: 1 } }), 5, 'energyDay приоритетнее');
+  assert.equal(eveningEnergyDay({ evening: { energyDay: null }, morning: { energy: 2 } }), 2);
+  assert.equal(eveningEnergyDay({ evening: { energyDay: 'abc' }, morning: { energy: 2 } }), null);
+  assert.equal(eveningEnergyDay({ evening: {}, morning: {} }), null);
+  assert.equal(eveningEnergyDay({}), null);
+  assert.equal(eveningEnergyDay(null), null);
+  assert.equal(eveningEnergyDay({ evening: { energyDay: NaN } }), null);
+});
+
+test('nightPhoneLevel: событие phone, самоотчёт 0..3, max, округление и клампы', () => {
+  assert.equal(nightPhoneLevel({}), 0);
+  assert.equal(nightPhoneLevel(null), 0);
+  assert.equal(nightPhoneLevel({ morning: {} }), 0);
+  assert.equal(nightPhoneLevel({ events: [{ type: 'awake' }, { type: 'note' }] }), 0);
+  assert.equal(nightPhoneLevel({ events: 'phone' }), 0, 'не-массив events игнорируется');
+  assert.equal(nightPhoneLevel({ events: [{ type: 'phone' }] }), 1);
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: 0 } }), 0);
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: 1 } }), 1);
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: 2 } }), 2);
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: 3 } }), 3);
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: '2' } }), 2, 'числовая строка');
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: 0 }, events: [{ type: 'phone' }] }), 1, 'событие поднимает до 1');
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: 3 }, events: [{ type: 'phone' }] }), 3, 'max(self, event)');
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: 2 }, events: [{ type: 'phone' }] }), 2);
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: 0.4 } }), 0, 'округление вниз');
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: 0.6 } }), 1, 'округление вверх');
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: 2.6 } }), 3);
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: 9 } }), 3, 'кламп сверху');
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: -2 } }), 0, 'кламп снизу');
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: null } }), 0);
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: NaN } }), 0);
+  assert.equal(nightPhoneLevel({ morning: { phoneNight: 'abc' } }), 0);
+});
+
+test('nightMetrics: новые поля recovery, energyDay, phoneNightLevel (канон и legacy)', () => {
+  const base = {
+    bedAt: local(2026, 12, 15, 23, 30).toISOString(),
+    sleepAt: local(2026, 12, 16, 0, 0).toISOString(),
+    wakeAt: local(2026, 12, 16, 8, 0).toISOString(),
+  };
+  const m = nightMetrics({
+    ...base,
+    morning: { recovery: 4, phoneNight: 2 },
+    evening: { energyDay: 5 },
+  });
+  assert.equal(m.recovery, 4);
+  assert.equal(m.energyDay, 5);
+  assert.equal(m.phoneNightLevel, 2);
+  // Остальные поля не изменились
+  assert.equal(m.sleepMin, 480);
+  assert.equal(m.phoneEvents, 0);
+  assert.equal(m.efficiency, (480 / 510) * 100);
+
+  const legacy = nightMetrics({
+    ...base,
+    morning: { quality: 3, energy: 2 },
+    events: [{ type: 'phone' }],
+  });
+  assert.equal(legacy.recovery, 3);
+  assert.equal(legacy.energyDay, 2);
+  assert.equal(legacy.phoneNightLevel, 1);
+
+  const plain = nightMetrics(base);
+  assert.equal(plain.recovery, null);
+  assert.equal(plain.energyDay, null);
+  assert.equal(plain.phoneNightLevel, 0);
+});
+
+test('summarize: avgRecovery, avgEnergyDay, avgPhoneNights, legacy-алиасы и fallback quality/energy', () => {
+  const n1 = nightWithSleep(addDays(REF, -3), 480, {
+    morning: { recovery: 4, phoneNight: 2 },
+    evening: { energyDay: 5 },
+  });
+  const n2 = nightWithSleep(addDays(REF, -2), 480, {
+    morning: { recovery: 2, phoneNight: 0 },
+    evening: { energyDay: 3 },
+  });
+  const n3 = nightWithSleep(addDays(REF, -1), 480, {
+    morning: { recovery: null, quality: 3, phoneNight: 0 },
+    evening: { energyDay: null, caffeine: 0 },
+    events: [{ type: 'phone' }],
+  });
+  const n4 = nightWithSleep(REF, 480, {
+    morning: { quality: 2, energy: 1 },
+    evening: {},
+  });
+
+  const s = summarize([n1, n2, n3, n4], 7, 480, REF);
+  assert.equal(s.count, 4);
+  assert.equal(s.avgRecovery, (4 + 2 + 3 + 2) / 4);
+  assert.equal(s.avgQuality, s.avgRecovery, 'avgQuality — legacy-алиас avgRecovery');
+  assert.equal(s.avgEnergyDay, (5 + 3 + 1) / 3);
+  assert.equal(s.avgEnergy, s.avgEnergyDay, 'avgEnergy — legacy-алиас avgEnergyDay');
+  assert.equal(s.avgPhoneNights, 2, 'n1 по самоотчёту, n3 по событию phone');
+
+  // Малое окно без значений → null, а не NaN/0.
+  const onlyPlain = summarize([nightWithSleep(REF, 480)], 7, 480, REF);
+  assert.equal(onlyPlain.avgRecovery, null);
+  assert.equal(onlyPlain.avgEnergyDay, null);
+  assert.equal(onlyPlain.avgPhoneNights, 0, 'count>0 и ни одной ночи с телефоном → 0');
+  assert.equal(onlyPlain.avgQuality, null);
+  assert.equal(onlyPlain.avgEnergy, null);
+});
+
+// ============================================================
+// 18. correlations: новые пары
+// ============================================================
+
+test('correlations: phone_recovery по шкале 0..3 с группами и текстом', () => {
+  const levels = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3];
+  const rec = [5, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 1, 1];
+  const nights = levels.map((lv, i) => {
+    const n = nightWithSleep(addDays(REF, -(13 - i)), 480, {
+      morning: { recovery: rec[i], phoneNight: lv },
+    });
+    return n;
+  });
+
+  const res = correlations(nights);
+  assert.deepEqual(res.map(c => c.key), ['phone_recovery']);
+  const c = res[0];
+  assert.equal(c.x, 'Ночной телефон');
+  assert.equal(c.y, 'Восстановление');
+  assert.equal(c.n, 14);
+  assert.equal(c.preliminary, false);
+  assert.ok(c.r < -0.9, `r=${c.r}`);
+  closeTo(spearman(levels, rec).r, c.r, 1e-12);
+  assert.equal(c.text, 'С телефоном ночью восстановление ниже.');
+  assert.equal(c.groups.length, 2);
+  const a = c.groups.find(g => g.label === 'Без ночного телефона');
+  const b = c.groups.find(g => g.label === 'С телефоном ночью');
+  assert.ok(a && b);
+  assert.equal(a.count, 4);
+  assert.equal(b.count, 10);
+  assert.equal(a.avgText, '4,8 из 5');
+  assert.equal(b.avgText, '2,5 из 5');
+});
+
+test('correlations: caffeine_recovery и caffeine_latency с группами по кофеину', () => {
+  const caffeine = [0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2];
+  const rec = [1, 1, 2, 2, 1, 2, 1, 4, 4, 3, 4, 5, 5, 5];
+  const lat = [10, 12, 11, 13, 10, 12, 11, 35, 36, 34, 35, 55, 56, 54];
+  const nights = caffeine.map((caf, i) =>
+    syntheticNight(addDays(REF, -(13 - i)), 45, lat[i], 480, {
+      morning: { recovery: rec[i] },
+      evening: { caffeine: caf },
+    }));
+
+  const res = correlations(nights);
+  const keys = res.map(c => c.key).sort();
+  assert.deepEqual(keys, ['caffeine_latency', 'caffeine_recovery']);
+
+  const cr = res.find(c => c.key === 'caffeine_recovery');
+  assert.equal(cr.x, 'Кофеин после 16:00');
+  assert.equal(cr.y, 'Восстановление');
+  assert.ok(cr.r > 0.9, `r=${cr.r}`);
+  assert.equal(cr.text, 'С кофеином после 16:00 восстановление выше.');
+  assert.equal(cr.groups.length, 2);
+  const ca = cr.groups.find(g => g.label === 'Без кофеина после 16:00');
+  const cb = cr.groups.find(g => g.label === 'С кофеином после 16:00');
+  assert.ok(ca && cb);
+  assert.equal(ca.count, 7);
+  assert.equal(cb.count, 7);
+  assert.equal(ca.avgText, '1,4 из 5');
+  assert.equal(cb.avgText, '4,3 из 5');
+
+  const cl = res.find(c => c.key === 'caffeine_latency');
+  assert.equal(cl.x, 'Кофеин после 16:00');
+  assert.equal(cl.y, 'Засыпание');
+  assert.ok(cl.r > 0.9, `r=${cl.r}`);
+  assert.equal(cl.text, 'С кофеином после 16:00 засыпаешь дольше.');
+  assert.equal(cl.groups.length, 2);
+  assert.equal(cl.groups.find(g => g.label === 'Без кофеина после 16:00').avgText, '11 мин');
+  assert.equal(cl.groups.find(g => g.label === 'С кофеином после 16:00').avgText, '44 мин');
+});
+
+test('correlations: alcohol_recovery и recovery_energyDay (+legacy quality/energy)', () => {
+  const alcohol = [0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2];
+  const rec = [5, 5, 4, 5, 4, 4, 4, 3, 3, 2, 2, 1, 1, 2];
+  const alcoholNights = alcohol.map((a, i) =>
+    nightWithSleep(addDays(REF, -(13 - i)), 480, {
+      morning: { recovery: rec[i] },
+      evening: { alcohol: a },
+    }));
+
+  const ar = correlations(alcoholNights);
+  assert.deepEqual(ar.map(c => c.key), ['alcohol_recovery']);
+  assert.equal(ar[0].x, 'Алкоголь вечером');
+  assert.equal(ar[0].y, 'Восстановление');
+  assert.ok(ar[0].r < -0.9, `r=${ar[0].r}`);
+  assert.equal(ar[0].text, 'С алкоголем вечером восстановление ниже.');
+  const ga = ar[0].groups.find(g => g.label === 'Без алкоголя');
+  const gb = ar[0].groups.find(g => g.label === 'С алкоголем');
+  assert.ok(ga && gb);
+  assert.equal(ga.count, 7);
+  assert.equal(gb.count, 7);
+
+  // recovery_energyDay: канонические поля (recovery + evening.energyDay).
+  const rec14 = [1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5];
+  const energy14 = [1, 1, 2, 2, 2, 1, 3, 3, 4, 4, 4, 5, 5, 5];
+  const canonical = rec14.map((r, i) =>
+    nightWithSleep(addDays(REF, -(13 - i)), 480, {
+      morning: { recovery: r },
+      evening: { energyDay: energy14[i] },
+    }));
+  const ce = correlations(canonical);
+  assert.deepEqual(ce.map(c => c.key), ['recovery_energyDay']);
+  assert.equal(ce[0].x, 'Восстановление');
+  assert.equal(ce[0].y, 'Энергия за день');
+  assert.ok(ce[0].r > 0.9, `r=${ce[0].r}`);
+  assert.equal(ce[0].text, 'Чем лучше восстановление утром, тем больше энергии за день.');
+  assert.equal(ce[0].groups.length, 2);
+  const low = ce[0].groups.find(g => g.label === 'Восстановление ниже обычного');
+  const high = ce[0].groups.find(g => g.label === 'Восстановление выше обычного');
+  assert.ok(low && high);
+  assert.equal(low.count, 9);
+  assert.equal(high.count, 5);
+  assert.equal(low.avgText, '2,1 из 5');
+  assert.equal(high.avgText, '4,6 из 5');
+
+  // Те же данные в legacy-полях quality/morning.energy дают ту же связь.
+  const legacy = rec14.map((r, i) =>
+    nightWithSleep(addDays(REF, -(13 - i)), 480, {
+      morning: { quality: r, energy: energy14[i] },
+    }));
+  const le = correlations(legacy);
+  assert.deepEqual(le.map(c => c.key), ['recovery_energyDay']);
+  assert.ok(le[0].r > 0.9);
+});
+
+// ============================================================
+// 19. earlyComparisons
+// ============================================================
+
+const OFF_SETTINGS = { ...SETTINGS, stepwise: false };
+
+test('earlyComparisons: пустой и мусорный ввод → []', () => {
+  assert.deepEqual(earlyComparisons([], SETTINGS), []);
+  assert.deepEqual(earlyComparisons(null, SETTINGS), []);
+  assert.deepEqual(earlyComparisons(undefined, SETTINGS), []);
+  assert.deepEqual(earlyComparisons([{}], SETTINGS), []);
+  // Мало ночей: ни одна группа не набирает 3 → [].
+  const two = [
+    manualNight(addDays(REF, -1), 45, 60, 540, { morning: { recovery: 2 }, evening: { stress: 4 } }),
+    manualNight(REF, 105, 120, 540, { morning: { recovery: 5 }, evening: { stress: 1 } }),
+  ];
+  assert.deepEqual(earlyComparisons(two, OFF_SETTINGS), []);
+});
+
+test('earlyComparisons: bed_sleep по ступени и медианный fallback', () => {
+  // stepwise:false → цель отбоя 00:45, targetBedRel = 405.
+  const nights = [
+    ...Array.from({ length: 3 }, (_, i) =>
+      syntheticNight(addDays(REF, -(5 - i)), 45, 15, 480)),
+    ...Array.from({ length: 3 }, (_, i) =>
+      syntheticNight(addDays(REF, -(2 - i)), 105, 15, 420)),
+  ];
+  const before = JSON.stringify(nights);
+  const res = earlyComparisons(nights, OFF_SETTINGS);
+  assert.equal(JSON.stringify(nights), before, 'входной массив не мутирован');
+  assert.equal(res.length, 1);
+  const c = res[0];
+  assert.equal(c.key, 'bed_sleep');
+  assert.equal(c.title, 'Отбой и длительность сна');
+  assert.equal(c.aCount, 3);
+  assert.equal(c.bCount, 3);
+  assert.equal(
+    c.text,
+    'Лёг до ступени (00:45): сон в среднем 8 ч (3 ночи). Позже ступени: 7 ч (3).',
+  );
+
+  // Fallback: все ночи позже ступени (targetBedRel 405) → делим по медиане bedRel.
+  // bedRel: 450,480,510,540,570,600 → медиана 525 → 02:45.
+  const lateBedRels = [450, 480, 510, 540, 570, 600];
+  const sleeps = [500, 490, 480, 460, 450, 440];
+  const late = lateBedRels.map((rel, i) =>
+    syntheticNight(addDays(REF, -(5 - i)), (rel + 1080) % 1440, 15, sleeps[i]));
+  const resLate = earlyComparisons(late, OFF_SETTINGS);
+  assert.equal(resLate.length, 1);
+  const lc = resLate[0];
+  assert.equal(lc.key, 'bed_sleep');
+  assert.equal(lc.aCount, 3);
+  assert.equal(lc.bCount, 3);
+  assert.equal(
+    lc.text,
+    'Лёг раньше обычного (до 02:45): сон в среднем 8 ч 10 мин (3 ночи). Лёг позже обычного: 7 ч 30 мин (3).',
+  );
+});
+
+test('earlyComparisons: screen_recovery с порогами 30/60 и медианным fallback', () => {
+  const mk = (screens, recs) => screens.map((s, i) =>
+    syntheticNight(addDays(REF, -(5 - i)), 45, 15, 480, {
+      morning: { recovery: recs[i] },
+      evening: { screenMin: s },
+    }));
+
+  const normal = mk([10, 20, 30, 60, 90, 120], [5, 4, 5, 2, 1, 2]);
+  const res = earlyComparisons(normal, OFF_SETTINGS);
+  assert.equal(res.length, 1);
+  const c = res[0];
+  assert.equal(c.key, 'screen_recovery');
+  assert.equal(c.title, 'Экран перед сном и восстановление');
+  assert.equal(c.aCount, 3);
+  assert.equal(c.bCount, 3);
+  assert.equal(
+    c.text,
+    'Экран до 30 мин: восстановление в среднем 4,7 из 5 (3 ночи). Экран от 1 часа: 1,7 из 5 (3).',
+  );
+
+  // Нет ночей <= 30 → fallback по медиане screenMin (60,70,80,90,40,50 → медиана 65).
+  const fallback = mk([40, 50, 60, 70, 80, 90], [5, 4, 4, 2, 2, 1]);
+  const fres = earlyComparisons(fallback, OFF_SETTINGS);
+  assert.equal(fres.length, 1);
+  const fc = fres[0];
+  assert.equal(fc.key, 'screen_recovery');
+  assert.equal(fc.aCount, 3);
+  assert.equal(fc.bCount, 3);
+  assert.equal(
+    fc.text,
+    'Экран меньше обычного (≤ 65 мин): восстановление в среднем 4,3 из 5 (3 ночи). Экран больше обычного: 1,7 из 5 (3).',
+  );
+});
+
+test('earlyComparisons: телефон, кофеин, стресс, дневной сон и алкоголь — порядок и тексты', () => {
+  const first = [0, 1, 2].map(i =>
+    syntheticNight(addDays(REF, -(5 - i)), 45, 15, 480, {
+      morning: { recovery: [4, 4, 5][i], phoneNight: 0 },
+      evening: { caffeine: 0, stress: 2, napMin: 0, alcohol: 0 },
+    }));
+  const second = [0, 1, 2].map(i =>
+    syntheticNight(addDays(REF, -(2 - i)), 45, 45, 480, {
+      morning: { recovery: [2, 2, 1][i], phoneNight: i === 2 ? null : 2 },
+      evening: { caffeine: 1, stress: 4, napMin: 30, alcohol: 1 },
+      ...(i === 2 ? { events: [{ type: 'phone' }] } : {}),
+    }));
+  const nights = [...first, ...second];
+
+  const res = earlyComparisons(nights, OFF_SETTINGS);
+  assert.deepEqual(
+    res.map(c => c.key),
+    ['phone_recovery', 'caffeine_latency', 'stress_recovery', 'nap_recovery', 'alcohol_recovery'],
+  );
+
+  const byKey = Object.fromEntries(res.map(c => [c.key, c]));
+  for (const c of res) {
+    assert.equal(c.aCount, 3);
+    assert.equal(c.bCount, 3);
+  }
+  assert.equal(byKey.phone_recovery.title, 'Ночной телефон и восстановление');
+  assert.equal(
+    byKey.phone_recovery.text,
+    'Без ночного телефона: восстановление в среднем 4,3 из 5 (3 ночи). С телефоном ночью: 1,7 из 5 (3).',
+  );
+  assert.equal(byKey.caffeine_latency.title, 'Кофеин после 16:00 и засыпание');
+  assert.equal(
+    byKey.caffeine_latency.text,
+    'Без кофеина после 16:00: засыпание в среднем 15 мин (3 ночи). С кофеином: 45 мин (3).',
+  );
+  assert.equal(byKey.stress_recovery.title, 'Стресс за день и восстановление');
+  assert.equal(
+    byKey.stress_recovery.text,
+    'Стресс 1–2: восстановление в среднем 4,3 из 5 (3 ночи). Стресс 4–5: 1,7 из 5 (3).',
+  );
+  assert.equal(byKey.nap_recovery.title, 'Дневной сон и восстановление');
+  assert.equal(
+    byKey.nap_recovery.text,
+    'Без дневного сна: восстановление в среднем 4,3 из 5 (3 ночи). С дневным сном: 1,7 из 5 (3).',
+  );
+  assert.equal(byKey.alcohol_recovery.title, 'Алкоголь вечером и восстановление');
+  assert.equal(
+    byKey.alcohol_recovery.text,
+    'Без алкоголя: восстановление в среднем 4,3 из 5 (3 ночи). С алкоголем: 1,7 из 5 (3).',
+  );
+
+  // Одна ночь с телефоном в группе B → сравнение не показывается (нужно ≥ 3 в обеих).
+  const sparsePhone = nights.map((n, i) => {
+    if (i < 3) return n;
+    const copy = { ...n, morning: { recovery: n.morning.recovery, phoneNight: 0 } };
+    return copy;
+  });
+  const sparseRes = earlyComparisons(sparsePhone, OFF_SETTINGS);
+  assert.ok(!sparseRes.some(c => c.key === 'phone_recovery'));
+});
+
+// ============================================================
+// 20. buildAdvice и фокус: новые поля
+// ============================================================
+
+test('buildAdvice: карточка «Восстановление: …» по полю recovery, без старых заголовков', () => {
+  const nights = Array.from({ length: 7 }, (_, i) =>
+    manualNight(addDays(REF, -(6 - i)), 45, 55, 540, {
+      morning: { recovery: 2, mood: 3 },
+      evening: { stress: 2, screenMin: 10, mood: 2, napMin: 0, energyDay: 3 },
+    }));
+  const cards = buildAdvice(nights, SETTINGS, REF);
+  const titles = cards.map(c => c.title);
+  assert.ok(titles.includes('Восстановление: 2,0 из 5'), titles.join(', '));
+  assert.ok(!titles.some(t => /Оценка качества/.test(t)), 'старого заголовка про качество быть не должно');
+  assert.ok(!cards.some(c => c.title.startsWith('Оценка качества сна')));
+  const card = cards.find(c => c.title === 'Восстановление: 2,0 из 5');
+  assert.match(
+    card.text,
+    /^Средняя за 7 дней\. Посмотри, что стоит перед сном: экран, кофеин после обеда, тяжёлая еда или недосып\. Начни с одного изменения за раз\.$/,
+  );
+});
+
+test('buildAdvice: «Экран перед сном» упоминает связь с длительностью сна (screen_sleep)', () => {
+  const screen = Array.from({ length: 14 }, (_, i) => i * 10);
+  const nights = screen.map((s, i) => {
+    const date = addDays(REF, -(13 - i));
+    const sleepMin = 560 - i * 4;
+    const sleepClock = 23 * 60 + 10;
+    const wakeClock = (sleepClock + sleepMin) % 1440;
+    return manualNight(date, 23 * 60, sleepClock, wakeClock, { evening: { screenMin: s } });
+  });
+  const corrs = correlations(nights, SETTINGS);
+  assert.ok(corrs.some(c => c.key === 'screen_sleep' && !c.preliminary));
+  const cards = buildAdvice(nights, SETTINGS, REF);
+  const card = cards.find(c => c.title === 'Экран перед сном');
+  assert.ok(card, cards.map(c => c.title).join(', '));
+  assert.match(card.text, /По твоим записям это уже связано с длительностью сна — проверь экспериментом\./);
+});
+
+test('computeFocusResult: medianRecovery, self-report phoneNight, deltas.recovery', () => {
+  const focus = { key: 'screen_off', startDate: '2026-12-08', endDate: '2026-12-14' };
+  const base = [
+    syntheticNight('2026-12-05', 45, 15, 480, { morning: { recovery: 2, phoneNight: 0 } }),
+    syntheticNight('2026-12-06', 45, 15, 480, { morning: { recovery: 3, phoneNight: 1 } }),
+    syntheticNight('2026-12-07', 45, 15, 480, { morning: { recovery: 4, phoneNight: 0 } }),
+  ];
+  const exp = [
+    syntheticNight('2026-12-08', 45, 15, 480, { morning: { recovery: 4, phoneNight: 0 } }),
+    syntheticNight('2026-12-09', 45, 15, 480, { morning: { recovery: 5, phoneNight: 2 } }),
+    syntheticNight('2026-12-10', 45, 15, 480, { morning: { recovery: 4, phoneNight: 3 } }),
+    syntheticNight('2026-12-11', 45, 15, 480, { morning: { recovery: 4 } }),
+  ];
+
+  const res = computeFocusResult(focus, [...base, ...exp], '2026-12-11');
+  assert.equal(res.baseline.medianRecovery, 3);
+  assert.equal(res.baseline.medianQuality, 3, 'legacy-алиас medianQuality');
+  assert.equal(res.experiment.medianRecovery, 4);
+  assert.equal(res.experiment.medianQuality, 4);
+  assert.equal(res.baseline.phoneNights, 1, 'phoneNights учитывает self-report phoneNight');
+  assert.equal(res.experiment.phoneNights, 2);
+  assert.equal(res.deltas.recovery, 1);
+  assert.equal(res.deltas.quality, 1, 'legacy-алиас quality в deltas');
+  assert.equal(res.deltas.phoneNights, 1);
 });
 
 // ============================================================

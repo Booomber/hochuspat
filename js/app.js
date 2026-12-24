@@ -5,7 +5,7 @@ import {
   MIN, pad2, toLocalDate, parseLocalDate, addDays, daysBetween, hhmmToMin, clockOf, fmtClock, fmtDur, fmtDurSigned, fmtDec,
   fmtDateShort, plural, targetBedtimeMin, expectedWakeDate, signedClockDiff, buildManualTimes, buildSessionTimes,
   validateTimes, nightMetrics, summarize, correlations, correlationStrength, buildAdvice, computeStepPlan,
-  FOCUS_PRESETS, focusPreset, computeFocusResult,
+  FOCUS_PRESETS, focusPreset, computeFocusResult, earlyComparisons, morningRecovery, eveningEnergyDay,
 } from './stats.js';
 import { loadState, saveState, defaultState, uid, sanitizeState } from './store.js';
 import { buildIcs } from './ics.js';
@@ -33,14 +33,17 @@ const MOON_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true
 const SCREEN_OPTS = [[0, '0'], [15, '15 мин'], [30, '30 мин'], [60, '1 ч'], [90, '1,5 ч'], [120, '2 ч+']];
 const NAP_OPTS = [[0, 'Не спал'], [20, '20 мин'], [40, '40 мин'], [60, '1 ч'], [90, '1,5 ч+']];
 const WASO_OPTS = [[0, 'Не просыпался'], [10, 'меньше 15 мин'], [20, '15–30 мин'], [45, '30–60 мин'], [75, 'больше часа']];
+const PHONE_OPTS = [[0, 'Нет'], [1, '1 раз'], [2, '2–3 раза'], [3, 'Долго сидел']];
+const CAFFEINE_OPTS = [[0, '0'], [1, '1 порция'], [2, '2+']];
+const ALCOHOL_OPTS = [[0, 'Нет'], [1, '1–2'], [2, '3+']];
 const SCALE_TEXT = {
   mood: ['Плохо', 'Так себе', 'Нормально', 'Хорошо', 'Отлично'],
   stress: ['Спокойно', 'Слегка', 'Средне', 'Напряжённо', 'Очень напряжённо'],
-  quality: ['Ужасно', 'Плохо', 'Средне', 'Хорошо', 'Отлично'],
-  moodMorning: ['Разбитое', 'Так себе', 'Нормально', 'Хорошо', 'Отличное'],
-  energy: ['Нет сил', 'Мало', 'Средне', 'Много', 'Полон сил'],
+  recovery: ['Разбитый', 'Так себе', 'Нормально', 'Отдохнувший', 'Полностью восстановился'],
+  moodMorning: ['Подавленное', 'Так себе', 'Нейтральное', 'Хорошее', 'Отличное'],
+  energyDay: ['Выжат', 'Мало сил', 'Средне', 'Много сил', 'Полон сил'],
 };
-const EVENING_KEYS = ['mood', 'stress', 'screenMin', 'napMin'];
+const EVENING_KEYS = ['mood', 'stress', 'screenMin', 'napMin', 'energyDay'];
 const HARD_SLEEP_MIN = 360;
 const HARD_FALL_ASLEEP_CLOCK = 180; // 03:00
 
@@ -258,7 +261,7 @@ function activeCard(now) {
     const label = needEvening && needFocus
       ? 'Добавить вечерние оценки и отметку фокуса'
       : needEvening
-        ? 'Добавить: настроение · стресс · экран · дневной сон'
+        ? 'Добавить вечерние оценки'
         : `Отметить фокус: ${focusP.short}`;
     eveningLink = `<button type="button" class="link-btn accent" data-action="edit-evening">${label}</button>`;
   }
@@ -309,7 +312,13 @@ function onboardingCard(today) {
 
 function nightSummaryCard(rec, title) {
   const m = nightMetrics(rec);
-  const q = rec.morning && rec.morning.quality;
+  const r = morningRecovery(rec);
+  const plan = currentPlan();
+  const targetSleep = state.settings.sleepNeedMin;
+  const bedDiff = signedClockDiff(m.bedClock, plan.bedClock);
+  const bedCompare = Math.abs(bedDiff) <= 5
+    ? `как ${plan.enabled ? 'ступень' : 'цель'}`
+    : `${bedDiff > 0 ? 'позже' : 'раньше'} ${plan.enabled ? 'ступени' : 'цели'} на ${fmtDur(Math.abs(bedDiff))}`;
   const awake = m.awakenings
     ? `<div class="last-item"><span class="last-val">${m.awakenings}</span><span class="last-label">${plural(m.awakenings, ['пробуждение', 'пробуждения', 'пробуждений'])}</span></div>`
     : '';
@@ -317,12 +326,13 @@ function nightSummaryCard(rec, title) {
     <div class="card-head"><h2 class="card-title">${title}</h2><button type="button" class="link-inline" data-action="edit-night" data-id="${rec.id}">Изменить</button></div>
     <div class="last-grid">
       <div class="last-main"><span class="last-big">${fmtDur(m.sleepMin)}</span><span class="last-label">сон</span></div>
-      ${q ? `<div class="last-item"><span class="last-val">${q}/5</span><span class="last-label">качество</span></div>` : ''}
+      ${r !== null ? `<div class="last-item"><span class="last-val">${r}/5</span><span class="last-label">восстановление</span></div>` : ''}
       <div class="last-item"><span class="last-val">${Math.round(m.latency)} мин</span><span class="last-label">засыпание</span></div>
       <div class="last-item"><span class="last-val">${Math.round(m.efficiency)}%</span><span class="last-label">эффективность</span></div>
       ${awake}
     </div>
     <p class="last-meta">Лёг в ${fmtClock(m.bedClock)} · уснул в ${fmtClock(m.sleepClock)} · подъём в ${fmtClock(m.wakeClock)} · в постели ${fmtDur(m.timeInBed)}${m.wasoMin > 0 ? ` · не спал ночью ${fmtDur(m.wasoMin)}` : ''}</p>
+    <p class="last-meta">Сон ${fmtDur(m.sleepMin)} · ориентир ${fmtDur(targetSleep)} (${fmtDurSigned(m.sleepMin - targetSleep)}) · отбой ${bedCompare}${m.phoneNightLevel > 0 ? ' · ночной телефон' : ''}</p>
   </section>`;
 }
 
@@ -394,7 +404,7 @@ function focusCard(today) {
 
 function openEveningPre() {
   if (state.active) { openEveningActive(); return; }
-  sheet = { type: 'evening', mode: 'pre', data: { mood: null, stress: null, screenMin: null, napMin: null, focusFollowed: null } };
+  sheet = { type: 'evening', mode: 'pre', data: { mood: null, stress: null, energyDay: null, screenMin: null, napMin: null, caffeine: null, alcohol: null, focusFollowed: null } };
   renderSheet();
 }
 
@@ -404,7 +414,8 @@ function openEveningActive() {
   sheet = {
     type: 'evening', mode: 'active',
     data: {
-      mood: ev.mood ?? null, stress: ev.stress ?? null, screenMin: ev.screenMin ?? null, napMin: ev.napMin ?? null,
+      mood: ev.mood ?? null, stress: ev.stress ?? null, energyDay: ev.energyDay ?? null,
+      screenMin: ev.screenMin ?? null, napMin: ev.napMin ?? null, caffeine: ev.caffeine ?? null, alcohol: ev.alcohol ?? null,
       focusFollowed: state.active.focusFollowed === true ? 1 : state.active.focusFollowed === false ? 0 : null,
     },
   };
@@ -465,9 +476,9 @@ function confirmSheetHtml() {
   </div>`;
 }
 
-function scaleField(name, label, ends, value) {
+function scaleField(name, label, ends, value, hint = '') {
   return `<div class="field">
-    <div class="field-head"><span class="field-label">${label}</span></div>
+    <div class="field-head"><span class="field-label">${label}</span>${hint ? `<span class="field-hint">${hint}</span>` : ''}</div>
     <div class="scale" role="group" aria-label="${label}">
       ${[1, 2, 3, 4, 5].map(v => `<button type="button" class="scale-btn" data-action="pick" data-name="${name}" data-value="${v}" aria-pressed="${value === v}" aria-label="${v} из 5 — ${SCALE_TEXT[name][v - 1]}">${v}</button>`).join('')}
     </div>
@@ -498,10 +509,13 @@ function eveningSheet() {
   <div class="sheet-head"><h2 id="sheet-title">${isActive ? 'Вечерние оценки' : 'Перед сном'}</h2><button type="button" class="icon-btn" data-action="close-sheet" aria-label="Закрыть">✕</button></div>
   <p class="sheet-sub">${isActive ? 'Добавь то, что не успел отметить. Все пункты необязательны.' : 'Отметь, как прошёл день. Все пункты необязательны — можно сразу нажать «Иду спать».'}</p>
   ${focusHtml}
-  ${scaleField('mood', 'Настроение вечером', ['Плохо', 'Отлично'], d.mood)}
+  ${scaleField('mood', 'Настроение вечером', ['Плохо', 'Отлично'], d.mood, 'про эмоции')}
   ${scaleField('stress', 'Стресс за день', ['Спокойно', 'Очень напряжённо'], d.stress)}
+  ${scaleField('energyDay', 'Энергии за день хватило?', ['Выжат', 'Полон сил'], d.energyDay, 'за весь день')}
   ${chipField('screenMin', 'Экран перед сном', SCREEN_OPTS, d.screenMin, 'за последние 2 часа')}
   ${chipField('napMin', 'Дневной сон', NAP_OPTS, d.napMin)}
+  ${chipField('caffeine', 'Кофеин после 16:00', CAFFEINE_OPTS, d.caffeine, 'кофе, чай, энергетики')}
+  ${chipField('alcohol', 'Алкоголь', ALCOHOL_OPTS, d.alcohol, 'порции за вечер')}
   ${isActive
     ? `<button type="button" class="btn primary btn-block" data-action="save-evening">Сохранить</button>
        <p class="sheet-foot">Ночь идёт с ${fmtClock(clockOf(state.active.bedAt))} · сейчас ${fmtClock(nowClock())}</p>`
@@ -539,9 +553,9 @@ function morningSheet() {
   </div>
   <p class="sheet-hint">Время засыпания подставлено как «отбой + ${state.settings.latencyBufferMin} мин» — поправь, если засыпал иначе.</p>
   ${chipField('wasoMin', 'Сколько не спал после засыпания?', WASO_OPTS, d.wasoMin, 'необязательно')}
-  ${scaleField('quality', 'Качество сна', ['Ужасно', 'Отлично'], d.quality)}
-  ${scaleField('moodMorning', 'Настроение утром', ['Разбитое', 'Отличное'], d.moodMorning)}
-  ${scaleField('energy', 'Энергия', ['Нет сил', 'Полон сил'], d.energy)}
+  ${chipField('phoneNight', 'Брал телефон ночью?', PHONE_OPTS, d.phoneNight, 'после того, как лёг')}
+  ${scaleField('recovery', 'Проснулся отдохнувшим?', ['Разбитый', 'Отдохнувший'], d.recovery, 'про тело и голову, не про настроение')}
+  ${scaleField('moodMorning', 'Настроение утром', ['Подавленное', 'Хорошее'], d.moodMorning, 'про эмоции')}
   <button type="button" class="btn primary btn-block" data-action="save-morning">Сохранить ночь</button>
   <p class="sheet-foot">Лёг в ${fmtClock(clockOf(a.bedAt))}${evCount ? ` · ночных отметок: ${evCount}` : ''}</p>`;
 }
@@ -562,14 +576,17 @@ function nightFormSheet() {
   </div>
   <div class="form-sub">Утром</div>
   ${chipField('wasoMin', 'Сколько не спал после засыпания?', WASO_OPTS, d.wasoMin, 'необязательно')}
-  ${scaleField('quality', 'Качество сна', ['Ужасно', 'Отлично'], d.quality)}
-  ${scaleField('moodMorning', 'Настроение утром', ['Разбитое', 'Отличное'], d.moodMorning)}
-  ${scaleField('energy', 'Энергия', ['Нет сил', 'Полон сил'], d.energy)}
+  ${chipField('phoneNight', 'Брал телефон ночью?', PHONE_OPTS, d.phoneNight, 'после того, как лёг')}
+  ${scaleField('recovery', 'Проснулся отдохнувшим?', ['Разбитый', 'Отдохнувший'], d.recovery, 'про тело и голову, не про настроение')}
+  ${scaleField('moodMorning', 'Настроение утром', ['Подавленное', 'Хорошее'], d.moodMorning, 'про эмоции')}
   <div class="form-sub">Вечером до сна</div>
-  ${scaleField('mood', 'Настроение вечером', ['Плохо', 'Отлично'], d.mood)}
+  ${scaleField('energyDay', 'Энергии за день хватило?', ['Выжат', 'Полон сил'], d.energyDay, 'за весь день')}
+  ${scaleField('mood', 'Настроение вечером', ['Плохо', 'Отлично'], d.mood, 'про эмоции')}
   ${scaleField('stress', 'Стресс за день', ['Спокойно', 'Очень напряжённо'], d.stress)}
   ${chipField('screenMin', 'Экран перед сном', SCREEN_OPTS, d.screenMin, 'за последние 2 часа')}
   ${chipField('napMin', 'Дневной сон', NAP_OPTS, d.napMin)}
+  ${chipField('caffeine', 'Кофеин после 16:00', CAFFEINE_OPTS, d.caffeine, 'кофе, чай, энергетики')}
+  ${chipField('alcohol', 'Алкоголь', ALCOHOL_OPTS, d.alcohol, 'порции за вечер')}
   <button type="button" class="btn primary btn-block" data-action="save-night">${editing ? 'Сохранить изменения' : 'Добавить ночь'}</button>
   ${editing ? '<button type="button" class="link-btn danger" data-action="delete-night">Удалить запись</button>' : ''}`;
 }
@@ -618,6 +635,9 @@ function beginSleep(data) {
       stress: data ? (data.stress ?? null) : null,
       screenMin: data ? (data.screenMin ?? null) : null,
       napMin: data ? (data.napMin ?? null) : null,
+      energyDay: data ? (data.energyDay ?? null) : null,
+      caffeine: data ? (data.caffeine ?? null) : null,
+      alcohol: data ? (data.alcohol ?? null) : null,
     },
     events: [],
     focusKey: focusForNight ? focusForNight.key : null,
@@ -632,7 +652,10 @@ function beginSleep(data) {
 function saveEveningActive() {
   if (!state.active || !sheet || sheet.type !== 'evening') return;
   const d = sheet.data;
-  state.active.evening = { mood: d.mood ?? null, stress: d.stress ?? null, screenMin: d.screenMin ?? null, napMin: d.napMin ?? null };
+  state.active.evening = {
+    mood: d.mood ?? null, stress: d.stress ?? null, screenMin: d.screenMin ?? null, napMin: d.napMin ?? null,
+    energyDay: d.energyDay ?? null, caffeine: d.caffeine ?? null, alcohol: d.alcohol ?? null,
+  };
   if (state.active.focusKey) {
     state.active.focusFollowed = d.focusFollowed === 1 ? true : d.focusFollowed === 0 ? false : null;
   }
@@ -660,7 +683,7 @@ function openMorning(wakeOverride = null) {
   const wakeTime = wakeOverride === 'anchor' ? fmtClock(plan.anchorClock) : fmtClock(nowClock(now));
   sheet = {
     type: 'morning',
-    data: { wakeTime, sleepTime: fmtClock(base), wasoMin: null, quality: null, moodMorning: null, energy: null },
+    data: { wakeTime, sleepTime: fmtClock(base), wasoMin: null, phoneNight: null, recovery: null, moodMorning: null },
   };
   renderSheet();
 }
@@ -699,12 +722,12 @@ function saveMorning() {
     sleepAt: times.sleepAt,
     wakeAt: times.wakeAt,
     events: state.active.events || [],
-    evening: state.active.evening || { mood: null, stress: null, screenMin: null, napMin: null },
+    evening: state.active.evening || { mood: null, stress: null, screenMin: null, napMin: null, energyDay: null, caffeine: null, alcohol: null },
     morning: {
-      quality: sheet.data.quality ?? null,
+      recovery: sheet.data.recovery ?? null,
       mood: sheet.data.moodMorning ?? null,
-      energy: sheet.data.energy ?? null,
       wasoMin: sheet.data.wasoMin ?? null,
+      phoneNight: sheet.data.phoneNight ?? null,
     },
     focus: focusActive ? { key: state.focus.key, followed: state.active.focusFollowed === true ? true : state.active.focusFollowed === false ? false : null } : null,
     createdAt: state.active.bedAt,
@@ -731,19 +754,23 @@ function openNightForm(night, dateStr = null) {
       sleepTime: fmtClock(clockOf(night.sleepAt)),
       wakeTime: fmtClock(clockOf(night.wakeAt)),
       wasoMin: night.morning?.wasoMin ?? null,
-      quality: night.morning?.quality ?? null,
+      phoneNight: night.morning?.phoneNight ?? null,
+      recovery: morningRecovery(night),
       moodMorning: night.morning?.mood ?? null,
-      energy: night.morning?.energy ?? null,
+      energyDay: eveningEnergyDay(night),
       mood: night.evening?.mood ?? null,
       stress: night.evening?.stress ?? null,
       screenMin: night.evening?.screenMin ?? null,
       napMin: night.evening?.napMin ?? null,
+      caffeine: night.evening?.caffeine ?? null,
+      alcohol: night.evening?.alcohol ?? null,
     };
   } else {
     d = {
       date: dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : today,
       bedTime: '', sleepTime: '', wakeTime: '',
-      wasoMin: null, quality: null, moodMorning: null, energy: null, mood: null, stress: null, screenMin: null, napMin: null,
+      wasoMin: null, phoneNight: null, recovery: null, moodMorning: null,
+      energyDay: null, mood: null, stress: null, screenMin: null, napMin: null, caffeine: null, alcohol: null,
     };
   }
   sheet = { type: 'night', editId: night ? night.id : null, data: d };
@@ -769,8 +796,11 @@ function saveNightForm() {
     sleepAt: times.sleepAt,
     wakeAt: times.wakeAt,
     events: existing?.events || [],
-    evening: { mood: d.mood ?? null, stress: d.stress ?? null, screenMin: d.screenMin ?? null, napMin: d.napMin ?? null },
-    morning: { quality: d.quality ?? null, mood: d.moodMorning ?? null, energy: d.energy ?? null, wasoMin: d.wasoMin ?? null },
+    evening: {
+      mood: d.mood ?? null, stress: d.stress ?? null, screenMin: d.screenMin ?? null, napMin: d.napMin ?? null,
+      energyDay: d.energyDay ?? null, caffeine: d.caffeine ?? null, alcohol: d.alcohol ?? null,
+    },
+    morning: { recovery: d.recovery ?? null, mood: d.moodMorning ?? null, wasoMin: d.wasoMin ?? null, phoneNight: d.phoneNight ?? null },
     focus: existing?.focus || null,
     createdAt: existing?.createdAt || nowIso,
     updatedAt: nowIso,
@@ -841,8 +871,9 @@ function viewStats() {
   }
   if (sum.avgEfficiency !== null) extra.push(statCard('Эффективность', `${Math.round(sum.avgEfficiency)}%`, 'сон / время в постели'));
   if (sum.avgLatency !== null) extra.push(statCard('Засыпание', `${Math.round(sum.avgLatency)} мин`, 'от «лёг» до «уснул»'));
-  if (sum.avgQuality !== null) extra.push(statCard('Качество сна', `${fmtDec(sum.avgQuality, 1)} / 5`, 'средняя оценка'));
-  if (sum.avgEnergy !== null) extra.push(statCard('Энергия', `${fmtDec(sum.avgEnergy, 1)} / 5`, 'средняя за период'));
+  if (sum.avgRecovery !== null) extra.push(statCard('Восстановление', `${fmtDec(sum.avgRecovery, 1)} / 5`, 'проснулся отдохнувшим'));
+  if (sum.avgEnergyDay !== null) extra.push(statCard('Энергия за день', `${fmtDec(sum.avgEnergyDay, 1)} / 5`, 'хватило ли сил за день'));
+  if (sum.avgPhoneNights !== null) extra.push(statCard('Ночной телефон', `${sum.avgPhoneNights} из ${sum.count}`, `${plural(sum.count, ['ночь', 'ночи', 'ночей'])} с телефоном ночью`));
 
   const bars = barChartSvg(state.nights, today, period, targetSleep);
   const gantt = ganttSvg(state.nights, today, period, plan);
@@ -864,10 +895,10 @@ function viewStats() {
     </section>`;
   }
   if (qual) {
-    html += `<div class="section-title">Качество сна</div><section class="card">${qual}</section>`;
+    html += `<div class="section-title">Восстановление утром</div><section class="card">${qual}</section>`;
   }
   html += `<div class="section-title">Что с чем связано</div>${corrCards()}
-    <section class="card"><p class="empty-note">Это корреляции по твоим записям, а не доказательство причины. Здесь остаются только связи, которые вряд ли случайны: нужно минимум 10 ночей с заполненными оценками и надёжная статистическая связь (p &lt; 0,01). Пока связей нет — это нормально.</p></section>`;
+    <section class="card"><p class="empty-note">Это средние и корреляции по твоим записям, а не доказательство причины. Надёжные связи остаются, только если им хватает данных: минимум 10 ночей с оценками и p &lt; 0,01. Пока связей нет — это нормально.</p></section>`;
   html += nightsSection();
   return html;
 }
@@ -875,8 +906,18 @@ function viewStats() {
 function corrCards() {
   const list = correlations(state.nights, state.settings);
   if (!list.length) {
-    const rated = state.nights.filter(n => n.morning && n.morning.quality !== null && n.morning.quality !== undefined).length;
-    return `<section class="card"><p class="empty-note">Пока надёжных связей не видно. Нужно минимум 10 ночей с заполненными оценками, а сейчас их ${rated}. Связи на 5–7 ночах обычно оказываются случайностью — лучше подождать данных.</p></section>`;
+    const early = earlyComparisons(state.nights, state.settings);
+    const rated = state.nights.filter(n => morningRecovery(n) !== null || eveningEnergyDay(n) !== null).length;
+    const need = Math.max(0, 10 - rated);
+    const progress = need > 0
+      ? `Надёжные связи появятся, когда наберётся минимум 10 ночей с оценками: сейчас ${rated}, осталось ещё ${need} ${plural(need, ['ночь', 'ночи', 'ночей'])}.`
+      : 'Оценок уже достаточно, но заметных надёжных связей пока нет.';
+    const earlyHtml = early.slice(0, 3).map(e => `<div class="corr-card">
+      <div class="corr-head"><strong>${e.title}</strong></div>
+      <p>${e.text}</p>
+      <span class="corr-meta">В сравнении ${e.aCount + e.bCount} ${plural(e.aCount + e.bCount, ['ночь', 'ночи', 'ночей'])} (${e.aCount} + ${e.bCount}) · просто средние, без вывода о причине</span>
+    </div>`).join('');
+    return earlyHtml + `<section class="card"><p class="empty-note">${progress} Связи на 5–7 ночах обычно оказываются случайностью — лучше подождать данных.</p></section>`;
   }
   const top = list.slice(0, 3).map(c => {
     const abs = Math.abs(c.r);
@@ -901,10 +942,10 @@ function nightsSection() {
   const list = state.nights.slice().sort((a, b) => (a.date < b.date ? 1 : -1)).slice(0, 20);
   const rows = list.map(n => {
     const m = nightMetrics(n);
-    const q = n.morning && n.morning.quality;
+    const r = morningRecovery(n);
     return `<button type="button" class="night-row" data-action="edit-night" data-id="${n.id}">
       <span class="night-date">${fmtDateShort(n.date)}</span>
-      <span class="night-main">${fmtDur(m.sleepMin)}${q ? ` · ${q}/5` : ''}</span>
+      <span class="night-main">${fmtDur(m.sleepMin)}${r !== null ? ` · восст. ${r}/5` : ''}</span>
       <span class="night-sub">${fmtClock(m.bedClock)}–${fmtClock(m.wakeClock)} · засыпание ${Math.round(m.latency)} мин</span>
     </button>`;
   }).join('');
@@ -1024,7 +1065,7 @@ function ganttSvg(nights, refDate, days, plan) {
 }
 
 function qualitySvg(nights, refDate, days) {
-  const map = new Map(nights.map(n => [n.date, n.morning ? n.morning.quality : null]));
+  const map = new Map(nights.map(n => [n.date, morningRecovery(n)]));
   const vals = [];
   for (let i = days - 1; i >= 0; i--) {
     const d = addDays(refDate, -i);
@@ -1035,7 +1076,7 @@ function qualitySvg(nights, refDate, days) {
   const X = i => padL + (W - padL - padR) * (days <= 1 ? 0.5 : i / (days - 1));
   const Y = q => padT + (H - padT - padB) * (1 - (q - 1) / 4);
 
-  let svg = `<svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="Качество сна по ночам"><title>Качество сна по ночам</title>`;
+  let svg = `<svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="Восстановление по ночам"><title>Восстановление по ночам</title>`;
   for (const q of [1, 3, 5]) {
     const y = Y(q);
     svg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="rgba(255,255,255,.06)" stroke-width="1"/>`;
@@ -1094,8 +1135,8 @@ function focusResultCard(res) {
     rows.push(compareRow('Засыпание', `${Math.round(base.medianLatency)} → ${Math.round(exp.medianLatency)} мин`, deltaCell(d.latency, 'down', v => `${Math.round(v)} мин`, 0)));
     rows.push(compareRow('Сон', `${fmtDur(base.medianSleepMin)} → ${fmtDur(exp.medianSleepMin)}`, deltaCell(d.sleepMin, 'up', v => fmtDur(v), 0)));
     rows.push(compareRow('Эффективность', `${Math.round(base.medianEfficiency)} → ${Math.round(exp.medianEfficiency)}%`, deltaCell(d.efficiency, 'up', v => `${Math.round(v)}%`, 0)));
-    if (d.quality !== null && d.quality !== undefined) {
-      rows.push(compareRow('Качество сна', `${fmtDec(base.medianQuality, 1)} → ${fmtDec(exp.medianQuality, 1)} из 5`, deltaCell(d.quality, 'up', v => fmtDec(v, 1), 1)));
+    if (d.recovery !== null && d.recovery !== undefined) {
+      rows.push(compareRow('Восстановление', `${fmtDec(base.medianRecovery, 1)} → ${fmtDec(exp.medianRecovery, 1)} из 5`, deltaCell(d.recovery, 'up', v => fmtDec(v, 1), 1)));
     }
     if (base.phoneNights + exp.phoneNights > 0) {
       rows.push(compareRow('Ночей с телефоном', `${base.phoneNights} → ${exp.phoneNights}`, deltaCell(d.phoneNights, 'down', v => String(Math.round(v)), 0)));
@@ -1325,7 +1366,7 @@ function viewSettings() {
     <button type="button" class="link-btn danger" data-action="clear-data">Удалить все данные</button>
   </section>
 
-  <p class="about">ХочуСпать · v1.1 · работает офлайн · без аккаунтов и рекламы</p>`;
+  <p class="about">ХочуСпать · v1.2 · работает офлайн · без аккаунтов и рекламы</p>`;
 }
 
 function handleBind(el) {
